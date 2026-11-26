@@ -4,12 +4,15 @@ cbb_check.py  --  college basketball moneyline check built on Bart Torvik's publ
 
 Data (bulk files Torvik publishes for download; one fetch per file per day, cached locally):
   https://barttorvik.com/2026_team_results.csv   team ratings (AdjOE, AdjDE, AdjTempo, Barthag)
-  https://barttorvik.com/2026_results.csv        Torvik's own daily game projections (optional)
+  https://barttorvik.com/2026_super_sked.csv     full schedule: Torvik's pre-game win prob + neutral flag
 
 Three numbers per game:
   ours    : efficiency-margin model from the ratings (tempo-adjusted, 3.5 pt home court, N(0, 10.5))
-  torvik  : Torvik's projection from 2026_results.csv if it parses, otherwise a Barthag log5 estimate
+  torvik  : Torvik's pre-game win prob from super_sked if the game is listed, otherwise a Barthag log5 estimate
   (feed)  : the sports-feed probability is added by Claude in chat, not by this script
+
+Site: when the game is in super_sked, its neutral flag overrides the N column in games.txt, and if
+FanDuel lists a true road team as home the sides are flipped. The N column is only a fallback.
 
 Usage:
   python3 cbb_check.py --inspect                    # show what the rating file looks like / what matched
@@ -75,6 +78,7 @@ ALIASES = {
     "ole miss": "mississippi",
     "pitt": "pittsburgh",
     "miami fl": "miami fl", "miami (fl)": "miami fl", "miami florida": "miami fl",
+    "miami hurricanes": "miami fl",
     "miami oh": "miami oh", "miami (oh)": "miami oh", "miami ohio": "miami oh",
     "saint marys": "saint mary's", "st marys": "saint mary's",
     "st johns": "st. john's", "saint johns": "st. john's",
@@ -408,45 +412,66 @@ def _erfinv(y):
 _PROJ_RE = re.compile(r"^(?P<fav>.+?)(?: -(?P<spread>[\d.]+), (?P<s1>\d+)-(?P<s2>\d+))? \((?P<pct>\d+)%\)$")
 
 
+def _float(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
 def load_projections(text):
     """
-    Parse YEAR_results.csv. Observed layout (no header), one row per game:
-      col0  team1 + team2 + 'M-D' run together with no delimiter, e.g. 'QueensWinthrop11-3'
-      col1  date 'M/D/YY'
-      col2  'Favorite -spread, proj-proj (win%)'  or  'Favorite (100%)' for a non-D1 opponent
-      col3  team1 projected points, col4 team2 projected points, then box-score fields
-    team2 appears to be the home side (team1 @ team2). Returns
-      {(team1 raw, team2 raw, 'M/D/YY'): (favorite raw name, favorite win prob)}
-    Matching later is done on raw Torvik spellings, which are the same in both files.
+    Parse YEAR_super_sked.csv (whole-season schedule, past and upcoming games; no header).
+    Columns used (checked against the 2027 file on 2026-11-26):
+      col1   date 'M/D/YY'
+      col3   '359 Army at 178 UTSA' (true road game) or '63 Georgetown vs. 19 Texas' (neutral)
+      col4   pre-game line: 'Favorite -spread, proj-proj (win%)' or 'Favorite (100%)' vs non-D1
+      col7   neutral flag: 1 = neutral, 0 = team2 at home (matched 'at'/'vs.' on all 6,056 rows)
+      col8   team1 (Torvik spelling)  col12 team1 win prob  col13 team1 projected points
+      col14  team2 (Torvik spelling)  col18 team2 win prob  col19 team2 projected points
+    For finished games cols 12/18 are overwritten after the fact, so the col4 percentage is the
+    reference: the precise columns are used only when they agree with it to within 1.5 points.
+    Returns {('M/D/YY', team1, team2): {"neutral": bool, "home": team or None, "p1": prob team1,
+             "pts1": float or None, "pts2": float or None}}
     """
     out = {}
     for r in csv.reader(io.StringIO(text)):
-        if len(r) < 5 or not re.fullmatch(r"\d{1,2}/\d{1,2}/\d{2}", r[1].strip()):
+        if len(r) < 20 or not re.fullmatch(r"\d{1,2}/\d{1,2}/\d{2}", r[1].strip()) or r[7] not in ("0", "1"):
             continue
-        m = _PROJ_RE.match(r[2].strip())
+        m = _PROJ_RE.match(r[4].strip())
         if not m:
             continue
-        concat = re.sub(r"\d{1,2}-\d{1,2}$", "", r[0].strip())
+        t1, t2 = r[8].strip(), r[14].strip()
         fav = m.group("fav").strip()
-        p = int(m.group("pct")) / 100.0
-        out[(concat, r[1].strip())] = (fav, p)
+        if fav == t1:
+            p1 = int(m.group("pct")) / 100.0
+        elif fav == t2:
+            p1 = 1 - int(m.group("pct")) / 100.0
+        else:
+            continue
+        c1, c2 = _float(r[12]), _float(r[18])
+        if c1 is not None and c2 is not None and abs(c1 - p1) <= 0.015 and abs(c1 + c2 - 1) <= 0.01:
+            p1 = c1
+        neutral = r[7] == "1"
+        out[(r[1].strip(), t1, t2)] = {"neutral": neutral, "home": None if neutral else t2, "p1": p1,
+                                       "pts1": _float(r[13]), "pts2": _float(r[19])}
     return out
 
 
-def torvik_file_prob(home, away, proj, when=None):
-    """Home win probability from the projections file for today's game, or None."""
+def torvik_lookup(home, away, proj, when=None):
+    """
+    Torvik's pre-game row for this pairing on the given date (default today), or None.
+    Returns {"p_home": Torvik's win prob for our `home`, "neutral": bool, "torvik_home": team or None}.
+    """
     if not proj:
         return None
     when = when or date.today()
     dstr = f"{when.month}/{when.day}/{when.year % 100}"
-    for concat in (f"{away}{home}", f"{home}{away}"):
-        hit = proj.get((concat, dstr))
+    for t1, t2 in ((away, home), (home, away)):
+        hit = proj.get((dstr, t1, t2))
         if hit:
-            fav, p = hit
-            if fav == home:
-                return p
-            if fav == away:
-                return 1 - p
+            p_home = hit["p1"] if t1 == home else 1 - hit["p1"]
+            return {"p_home": p_home, "neutral": hit["neutral"], "torvik_home": hit["home"]}
     return None
 
 
@@ -494,12 +519,16 @@ def main():
 
     proj = {}
     try:
-        ptext, phow = fetch(f"{BASE}/{SEASON}_results.csv", f"{SEASON}_results.csv", a.refresh)
+        ptext, phow = fetch(f"{BASE}/{SEASON}_super_sked.csv", f"{SEASON}_super_sked.csv", a.refresh)
         proj = load_projections(ptext)
-        print(f"Torvik projections file: {phow}; {len(proj)} game rows parsed "
-              f"({'Barthag log5 will stand in' if not proj else 'games not in the file fall back to Barthag log5'})")
+        dstr = f"{date.today().month}/{date.today().day}/{date.today().year % 100}"
+        n_today = sum(1 for k in proj if k[0] == dstr)
+        n_neu = sum(1 for k, v in proj.items() if k[0] == dstr and v["neutral"])
+        print(f"Torvik schedule (super_sked): {phow}; {len(proj)} game rows parsed, {n_today} today "
+              f"({n_neu} neutral). Site and Torvik number come from here; unlisted games use games.txt N "
+              f"and Barthag log5")
     except Exception as e:  # noqa: BLE001
-        print(f"Torvik projections file: unavailable ({e}); using Barthag log5 as the Torvik number")
+        print(f"Torvik schedule (super_sked): unavailable ({e}); using games.txt N flags and Barthag log5")
 
     if a.inspect:
         print("\nFirst 3 raw rows of the ratings file:")
@@ -528,6 +557,20 @@ def main():
     for g in games:
         h, hhow = m.match(g["home"])
         aw, ahow = m.match(g["away"])
+        tsk = torvik_lookup(h, aw, proj) if (h and aw) else None
+        site_note = ""
+        if tsk:
+            if tsk["neutral"] != g["neutral"]:
+                site_note = (f"; site from Torvik: {'neutral' if tsk['neutral'] else 'home game'} "
+                             f"(games.txt said {'N' if g['neutral'] else 'home'})")
+            g["neutral"] = tsk["neutral"]
+            if not tsk["neutral"] and tsk["torvik_home"] == aw:
+                # FanDuel listed the true home team as away: flip so home court goes to the right side
+                g = {**g, "home": g["away"], "away": g["home"],
+                     "home_price": g["away_price"], "away_price": g["home_price"]}
+                h, aw, hhow, ahow = aw, h, ahow, hhow
+                tsk = {**tsk, "p_home": 1 - tsk["p_home"]}
+                site_note += f"; home/away flipped to match Torvik ({h} at home)"
         label = f"{g['away']} @ {g['home']}" + (" (N)" if g["neutral"] else "")
         if h is None or aw is None:
             print(f"{label[:52]:52s} {'':6s} {'':6s} {'':6s} {'':6s} {'':7s} {'':6s}  SKIP: "
@@ -538,8 +581,8 @@ def main():
             continue
 
         p_home, margin, hp, apts = our_prob(h, aw, ratings, g["neutral"])
-        t_home = torvik_file_prob(h, aw, proj)
-        src = "file"
+        t_home = tsk["p_home"] if tsk else None
+        src = "super_sked"
         if t_home is None:
             t_home = torvik_barthag_prob(h, aw, ratings, g["neutral"])
             src = "barthag"
@@ -575,7 +618,7 @@ def main():
                             "torvik_source": src, "ev_at_stake": round(ev, 2), "verdict": verdict[0],
                             "proj_margin_home": round(margin, 1), "proj_score": f"{hp:.0f}-{apts:.0f}"})
         print(f"{'':52s} proj {h} {hp:.0f}, {aw} {apts:.0f}  (home margin {margin:+.1f}; "
-              f"matched home={h!r} [{hhow}], away={aw!r} [{ahow}]; torvik via {src})")
+              f"matched home={h!r} [{hhow}], away={aw!r} [{ahow}]; torvik via {src}{site_note})")
 
     if a.json:
         print("\n" + json.dumps(results, indent=1))
