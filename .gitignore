@@ -1,0 +1,9 @@
+# secrets
+.odds_api_key
+.env
+# local env and caches
+.venv/
+__pycache__/
+data/
+odds/
+.DS_Store
