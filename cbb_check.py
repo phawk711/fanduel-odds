@@ -3,8 +3,9 @@
 cbb_check.py  --  college basketball moneyline check built on Bart Torvik's published data.
 
 Data (bulk files Torvik publishes for download; one fetch per file per day, cached locally):
-  https://barttorvik.com/2026_team_results.csv   team ratings (AdjOE, AdjDE, AdjTempo, Barthag)
-  https://barttorvik.com/2026_super_sked.csv     full schedule: Torvik's pre-game win prob + neutral flag
+  ({SEASON} = the year the season ends, e.g. 2027 for 2026-27; see _season_label below)
+  https://barttorvik.com/{SEASON}_team_results.csv   team ratings (AdjOE, AdjDE, AdjTempo, Barthag)
+  https://barttorvik.com/{SEASON}_super_sked.csv     full schedule: Torvik's pre-game win prob + neutral flag
 
 Three numbers per game:
   ours    : efficiency-margin model from the ratings (tempo-adjusted, 3.5 pt home court, N(0, 10.5))

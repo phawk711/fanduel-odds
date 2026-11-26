@@ -7,3 +7,5 @@ __pycache__/
 data/
 odds/
 .DS_Store
+# daily slate input, regenerated each run
+games.txt
