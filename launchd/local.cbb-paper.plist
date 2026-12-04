@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Daily 10:00 AM paper run of cbb_paper.py (settle, log, report). Paper only: it places no bets.
+  __REPO__ is replaced with this folder's path at install time; see README.md ("CBB paper test").
+  If the Mac is asleep at 10:00, launchd runs the job when it wakes.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.cbb-paper</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__REPO__/.venv/bin/python</string>
+    <string>__REPO__/cbb_paper.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>10</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>__REPO__/data/cbb_paper.log</string>
+  <key>StandardErrorPath</key>
+  <string>__REPO__/data/cbb_paper.log</string>
+  <key>RunAtLoad</key>
+  <false/>
+</dict>
+</plist>

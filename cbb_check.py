@@ -80,6 +80,8 @@ ALIASES = {
     "pitt": "pittsburgh",
     "miami fl": "miami fl", "miami (fl)": "miami fl", "miami florida": "miami fl",
     "miami hurricanes": "miami fl",
+    "uic": "illinois chicago", "uic flames": "illinois chicago",
+    "loyola chi": "loyola chicago", "loyola (chi)": "loyola chicago",
     "miami oh": "miami oh", "miami (oh)": "miami oh", "miami ohio": "miami oh",
     "saint marys": "saint mary's", "st marys": "saint mary's",
     "st johns": "st. john's", "saint johns": "st. john's",
@@ -169,30 +171,70 @@ def fmt_price(price):
     return f"+{p}" if p > 0 else str(p)
 
 
-def fetch(url, cache_name, refresh=False):
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    path = os.path.join(CACHE_DIR, cache_name)
-    if not refresh and os.path.exists(path):
-        age_h = (time.time() - os.path.getmtime(path)) / 3600.0
-        if age_h < CACHE_HOURS:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                return f.read(), f"cache ({age_h:.1f}h old)"
-    # barttorvik.com robots.txt asks for a 10-second crawl delay; honor it between downloads
+USER_AGENT = "cbb_check/1.0 (personal use, one pull per day)"
+CRAWL_DELAY = 10.0    # seconds between barttorvik.com downloads (robots.txt Crawl-Delay)
+
+
+class RobotsDisallowed(Exception):
+    """barttorvik.com's robots.txt does not allow this script's user agent to fetch the URL."""
+
+
+def _download(url):
+    """One polite GET: waits out the crawl delay since the previous download, then fetches."""
     global _LAST_FETCH
-    wait = 10.0 - (time.time() - _LAST_FETCH)
+    wait = CRAWL_DELAY - (time.time() - _LAST_FETCH)
     if wait > 0:
         time.sleep(wait)
     _LAST_FETCH = time.time()
     try:
         import requests  # type: ignore
-        r = requests.get(url, timeout=30, headers={"User-Agent": "cbb_check/1.0 (personal use, one pull per day)"})
+        r = requests.get(url, timeout=30, headers={"User-Agent": USER_AGENT})
         r.raise_for_status()
-        text = r.text
+        return r.text
     except ImportError:
         import urllib.request
-        req = urllib.request.Request(url, headers={"User-Agent": "cbb_check/1.0 (personal use, one pull per day)"})
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=30) as resp:
-            text = resp.read().decode("utf-8", errors="replace")
+            return resp.read().decode("utf-8", errors="replace")
+
+
+def _cached(path, max_age_hours):
+    if os.path.exists(path):
+        age_h = (time.time() - os.path.getmtime(path)) / 3600.0
+        if age_h < max_age_hours:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read(), age_h
+    return None, None
+
+
+def _robots_allows(url, max_age_hours):
+    """Check barttorvik.com/robots.txt (cached like the data files) for this script's user agent."""
+    import urllib.robotparser
+    path = os.path.join(CACHE_DIR, "robots.txt")
+    text, _ = _cached(path, max_age_hours)
+    if text is None:
+        text = _download(f"{BASE}/robots.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+    rp = urllib.robotparser.RobotFileParser()
+    rp.parse(text.splitlines())
+    return rp.can_fetch(USER_AGENT, url)
+
+
+def fetch(url, cache_name, refresh=False, max_age_hours=None):
+    """Cached download from barttorvik.com. A cached copy younger than max_age_hours (default
+    CACHE_HOURS) is reused; otherwise robots.txt is checked and the file is downloaded once,
+    at least CRAWL_DELAY seconds after the previous download."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    max_age = CACHE_HOURS if max_age_hours is None else max_age_hours
+    path = os.path.join(CACHE_DIR, cache_name)
+    if not refresh:
+        text, age_h = _cached(path, max_age)
+        if text is not None:
+            return text, f"cache ({age_h:.1f}h old)"
+    if not _robots_allows(url, max_age):
+        raise RobotsDisallowed(f"robots.txt disallows {url} for user agent {USER_AGENT!r}")
+    text = _download(url)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
     return text, "downloaded"
@@ -501,6 +543,98 @@ def parse_games(args_games, path):
     return games
 
 
+# ----------------------------------------------------------------------------- importable pieces
+def load_torvik(refresh=False, max_age_hours=None):
+    """
+    Ratings plus Torvik's schedule/projections, from cache or barttorvik.com (see fetch()).
+    Returns (ratings, proj, lines, ratings_text): `lines` are the status lines main() prints.
+    proj is {} if super_sked is unavailable; ratings failing raises.
+    """
+    lines = []
+    text, how = fetch(f"{BASE}/{SEASON}_team_results.csv", f"{SEASON}_team_results.csv", refresh, max_age_hours)
+    ratings, info = load_ratings(text)
+    lines.append(f"Torvik season {SEASON} ratings: {how}; {info}")
+    proj = {}
+    try:
+        ptext, phow = fetch(f"{BASE}/{SEASON}_super_sked.csv", f"{SEASON}_super_sked.csv", refresh, max_age_hours)
+        proj = load_projections(ptext)
+        dstr = f"{date.today().month}/{date.today().day}/{date.today().year % 100}"
+        n_today = sum(1 for k in proj if k[0] == dstr)
+        n_neu = sum(1 for k, v in proj.items() if k[0] == dstr and v["neutral"])
+        lines.append(f"Torvik schedule (super_sked): {phow}; {len(proj)} game rows parsed, {n_today} today "
+                     f"({n_neu} neutral). Site and Torvik number come from here; unlisted games use games.txt N "
+                     f"and Barthag log5")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"Torvik schedule (super_sked): unavailable ({e}); using games.txt N flags and Barthag log5")
+    return ratings, proj, lines, text
+
+
+def evaluate_game(g, ratings, proj, matcher, when=None, allow_illinois=False):
+    """
+    Run the model on one game dict {"away","home","away_price","home_price","neutral"}.
+    Site comes from Torvik's schedule when the game is listed there (see torvik_lookup); a true
+    home team that FanDuel listed as away is flipped, prices included.
+    Returns a dict. On skip: {"skip": reason, "label": ...}. Otherwise keys:
+      g (possibly flipped copy), label, h, aw, hhow, ahow, neutral, site_note,
+      p_home (ours), t_home (Torvik), src ("super_sked" or "barthag"), margin, hp, apts.
+    """
+    h, hhow = matcher.match(g["home"])
+    aw, ahow = matcher.match(g["away"])
+    g = dict(g)
+    tsk = torvik_lookup(h, aw, proj, when) if (h and aw) else None
+    site_note = ""
+    if tsk:
+        if tsk["neutral"] != g["neutral"]:
+            site_note = (f"; site from Torvik: {'neutral' if tsk['neutral'] else 'home game'} "
+                         f"(games.txt said {'N' if g['neutral'] else 'home'})")
+        g["neutral"] = tsk["neutral"]
+        if not tsk["neutral"] and tsk["torvik_home"] == aw:
+            # FanDuel listed the true home team as away: flip so home court goes to the right side
+            g = {**g, "home": g["away"], "away": g["home"],
+                 "home_price": g["away_price"], "away_price": g["home_price"]}
+            h, aw, hhow, ahow = aw, h, ahow, hhow
+            tsk = {**tsk, "p_home": 1 - tsk["p_home"]}
+            site_note += f"; home/away flipped to match Torvik ({h} at home)"
+    label = f"{g['away']} @ {g['home']}" + (" (N)" if g["neutral"] else "")
+    if h is None or aw is None:
+        reason = (f"{'home ' + hhow if h is None else ''}{' / ' if h is None and aw is None else ''}"
+                  f"{'away ' + ahow if aw is None else ''}")
+        return {"skip": reason, "label": label, "g": g}
+    illinois = key(h) in ILLINOIS_KEYS or key(aw) in ILLINOIS_KEYS
+    if illinois and not allow_illinois:
+        return {"skip": "Illinois school (house rule)", "illinois": True, "label": label, "g": g,
+                "h": h, "aw": aw}
+
+    p_home, margin, hp, apts = our_prob(h, aw, ratings, g["neutral"])
+    t_home = tsk["p_home"] if tsk else None
+    src = "super_sked"
+    if t_home is None:
+        t_home = torvik_barthag_prob(h, aw, ratings, g["neutral"])
+        src = "barthag"
+    return {"skip": None, "illinois": illinois, "g": g, "label": label, "h": h, "aw": aw,
+            "hhow": hhow, "ahow": ahow,
+            "neutral": g["neutral"], "site_note": site_note, "p_home": p_home, "t_home": t_home,
+            "src": src, "margin": margin, "hp": hp, "apts": apts}
+
+
+def price_side(p_side, t_side, price, stake=10.0):
+    """cbb_check's per-side numbers: (implied, p_use, ev, agree, verdict)."""
+    impl = american_to_implied(price)
+    p_use = p_side if t_side is None else min(p_side, t_side)   # conservative: the lower of the two
+    ev = p_use * american_profit(price, stake) - (1 - p_use) * stake - 0.50
+    agree = t_side is None or abs(p_side - t_side) <= AGREE_MAX
+    if price <= PARLAY_MAX_PRICE:
+        if not agree:
+            verdict = "models disagree 10+"
+        elif p_use >= impl + EDGE_MIN:
+            verdict = "PARLAY LEG OK"
+        else:
+            verdict = "no edge vs price"
+    else:
+        verdict = "+EV straight (not a parlay leg)" if (p_use >= impl + EDGE_MIN and agree) else ""
+    return impl, p_use, ev, agree, verdict
+
+
 # ----------------------------------------------------------------------------- main
 def main():
     global HOME_COURT
@@ -514,22 +648,9 @@ def main():
     a = ap.parse_args()
     HOME_COURT = a.hca
 
-    text, how = fetch(f"{BASE}/{SEASON}_team_results.csv", f"{SEASON}_team_results.csv", a.refresh)
-    ratings, info = load_ratings(text)
-    print(f"Torvik season {SEASON} ratings: {how}; {info}")
-
-    proj = {}
-    try:
-        ptext, phow = fetch(f"{BASE}/{SEASON}_super_sked.csv", f"{SEASON}_super_sked.csv", a.refresh)
-        proj = load_projections(ptext)
-        dstr = f"{date.today().month}/{date.today().day}/{date.today().year % 100}"
-        n_today = sum(1 for k in proj if k[0] == dstr)
-        n_neu = sum(1 for k, v in proj.items() if k[0] == dstr and v["neutral"])
-        print(f"Torvik schedule (super_sked): {phow}; {len(proj)} game rows parsed, {n_today} today "
-              f"({n_neu} neutral). Site and Torvik number come from here; unlisted games use games.txt N "
-              f"and Barthag log5")
-    except Exception as e:  # noqa: BLE001
-        print(f"Torvik schedule (super_sked): unavailable ({e}); using games.txt N flags and Barthag log5")
+    ratings, proj, lines, text = load_torvik(a.refresh)
+    for ln in lines:
+        print(ln)
 
     if a.inspect:
         print("\nFirst 3 raw rows of the ratings file:")
@@ -556,70 +677,28 @@ def main():
 
     results = []
     for g in games:
-        h, hhow = m.match(g["home"])
-        aw, ahow = m.match(g["away"])
-        tsk = torvik_lookup(h, aw, proj) if (h and aw) else None
-        site_note = ""
-        if tsk:
-            if tsk["neutral"] != g["neutral"]:
-                site_note = (f"; site from Torvik: {'neutral' if tsk['neutral'] else 'home game'} "
-                             f"(games.txt said {'N' if g['neutral'] else 'home'})")
-            g["neutral"] = tsk["neutral"]
-            if not tsk["neutral"] and tsk["torvik_home"] == aw:
-                # FanDuel listed the true home team as away: flip so home court goes to the right side
-                g = {**g, "home": g["away"], "away": g["home"],
-                     "home_price": g["away_price"], "away_price": g["home_price"]}
-                h, aw, hhow, ahow = aw, h, ahow, hhow
-                tsk = {**tsk, "p_home": 1 - tsk["p_home"]}
-                site_note += f"; home/away flipped to match Torvik ({h} at home)"
-        label = f"{g['away']} @ {g['home']}" + (" (N)" if g["neutral"] else "")
-        if h is None or aw is None:
-            print(f"{label[:52]:52s} {'':6s} {'':6s} {'':6s} {'':6s} {'':7s} {'':6s}  SKIP: "
-                  f"{'home ' + hhow if h is None else ''}{' / ' if h is None and aw is None else ''}{'away ' + ahow if aw is None else ''}")
+        ev_ = evaluate_game(g, ratings, proj, m)
+        label = ev_["label"]
+        if ev_["skip"]:
+            print(f"{label[:52]:52s} {'':6s} {'':6s} {'':6s} {'':6s} {'':7s} {'':6s}  SKIP: {ev_['skip']}")
             continue
-        if key(h) in ILLINOIS_KEYS or key(aw) in ILLINOIS_KEYS:
-            print(f"{label[:52]:52s} {'':6s} {'':6s} {'':6s} {'':6s} {'':7s} {'':6s}  SKIP: Illinois school (house rule)")
-            continue
-
-        p_home, margin, hp, apts = our_prob(h, aw, ratings, g["neutral"])
-        t_home = tsk["p_home"] if tsk else None
-        src = "super_sked"
-        if t_home is None:
-            t_home = torvik_barthag_prob(h, aw, ratings, g["neutral"])
-            src = "barthag"
+        g, h, aw, p_home, t_home = ev_["g"], ev_["h"], ev_["aw"], ev_["p_home"], ev_["t_home"]
+        src, margin, hp, apts = ev_["src"], ev_["margin"], ev_["hp"], ev_["apts"]
 
         for side, team, p_side, t_side, price in (
             ("home", h, p_home, t_home, g["home_price"]),
             ("away", aw, 1 - p_home, (1 - t_home) if t_home is not None else None, g["away_price"]),
         ):
-            impl = american_to_implied(price)
-            p_use = p_side if t_side is None else min(p_side, t_side)   # conservative: the lower of the two
-            ev = p_use * american_profit(price, a.stake) - (1 - p_use) * a.stake - 0.50
-            agree = t_side is None or abs(p_side - t_side) <= AGREE_MAX
-            verdict = []
-            if price <= PARLAY_MAX_PRICE:
-                if not agree:
-                    verdict.append("models disagree 10+")
-                elif p_use >= impl + EDGE_MIN:
-                    verdict.append("PARLAY LEG OK")
-                else:
-                    verdict.append("no edge vs price")
-            else:
-                if p_use >= impl + EDGE_MIN and agree:
-                    verdict.append("+EV straight (not a parlay leg)")
-                else:
-                    verdict.append("")
-            if not verdict[0] and side == "away":
-                verdict[0] = ""
+            impl, p_use, ev, agree, verdict = price_side(p_side, t_side, price, a.stake)
             tv = f"{t_side*100:5.1f}%" if t_side is not None else "  n/a "
             print(f"{(label if side == 'home' else '')[:52]:52s} {side:6s} {fmt_price(price):6s} "
-                  f"{impl*100:5.1f}% {p_side*100:5.1f}% {tv:7s} {ev:6.2f}  {verdict[0]}")
+                  f"{impl*100:5.1f}% {p_side*100:5.1f}% {tv:7s} {ev:6.2f}  {verdict}")
             results.append({"game": label, "side": side, "team": team, "price": price, "implied": round(impl, 4),
                             "ours": round(p_side, 4), "torvik": None if t_side is None else round(t_side, 4),
-                            "torvik_source": src, "ev_at_stake": round(ev, 2), "verdict": verdict[0],
+                            "torvik_source": src, "ev_at_stake": round(ev, 2), "verdict": verdict,
                             "proj_margin_home": round(margin, 1), "proj_score": f"{hp:.0f}-{apts:.0f}"})
         print(f"{'':52s} proj {h} {hp:.0f}, {aw} {apts:.0f}  (home margin {margin:+.1f}; "
-              f"matched home={h!r} [{hhow}], away={aw!r} [{ahow}]; torvik via {src}{site_note})")
+              f"matched home={h!r} [{ev_['hhow']}], away={aw!r} [{ev_['ahow']}]; torvik via {src}{ev_['site_note']})")
 
     if a.json:
         print("\n" + json.dumps(results, indent=1))

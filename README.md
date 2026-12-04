@@ -41,3 +41,40 @@ echo "YOUR_KEY" > .odds_api_key      # or: export ODDS_API_KEY=YOUR_KEY
   The game lookup and `budget` are free.
 - Times are America/Chicago. EPL boards get an extra `draw_ml` column.
 - Games FanDuel hasn't priced are kept as blank rows and listed in the terminal.
+
+## CBB paper test (`cbb_paper.py`, Mac only)
+
+A daily **paper** test of the `cbb_check.py` model against FanDuel prices, to measure hit rate before
+any real promo token goes on college basketball. It never places bets; its only output is
+`data/cbb_paper.csv` (gitignored, like the rest of `data/`). Torvik files are fetched only from the Mac,
+after a robots.txt check, 10 seconds apart, and a cached copy under 12 hours old is reused.
+
+Each morning (one command, does settle, then log, then report):
+
+```bash
+cd "/path/to/this/repo" && .venv/bin/python cbb_paper.py
+```
+
+- `--settle` fills final scores for earlier rows from ESPN's public scoreboard and marks the pick
+  win/loss at a flat $10 at the logged price. Games that aren't final stay open.
+- `--log` writes one row per D1 game on today's slate that hasn't tipped: model win prob, FanDuel
+  moneyline with the vig removed, both spreads, the edge in points, and the pick. Costs 2 Odds API requests.
+- `--report` prints the record, ROI, a calibration table and the UNLOCK line.
+
+Rules: a game is **flagged** when the model's probability for the pick beats the devigged market by
+3+ points. The model probability is the one `cbb_check.py` bets on (per side, the lower of its own
+efficiency model and Torvik's pre-game number). Games involving an Illinois school are logged with
+`excluded=true`, never flagged, and left out of the report figures.
+
+**Unlock rule:** the report ends `UNLOCK: YES` only when at least 100 flagged games have settled
+**and** flagged favorites (pick priced below even money) are winning at or above the model's average
+predicted probability for them. Until then it says how many flagged games are still needed.
+
+To run it automatically at 10:00 AM, install the launch agent (from this folder):
+
+```bash
+sed "s|__REPO__|$PWD|g" launchd/local.cbb-paper.plist > ~/Library/LaunchAgents/local.cbb-paper.plist && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.cbb-paper.plist
+```
+
+Output goes to `data/cbb_paper.log`. Remove it with
+`launchctl bootout gui/$(id -u)/local.cbb-paper && rm ~/Library/LaunchAgents/local.cbb-paper.plist`.

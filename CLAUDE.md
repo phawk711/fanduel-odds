@@ -31,6 +31,7 @@ Your job is to run `fd_odds.py`, show him the results and send him the CSV.
 - **Never run `cbb_check.py` in a cloud session.** It downloads Bart Torvik's files from barttorvik.com, and that
   site's robots.txt blocks Anthropic's agents (`ClaudeBot`, `anthropic-ai`) from the whole site. Paul runs it on
   his Mac. In a cloud session, only build `games.txt` from `fd_odds.py board ncaab --today` and print it for him.
+- The same applies to `cbb_paper.py` (daily paper test; it imports cbb_check.py and fetches the same files).
 - `games.txt` format: `Away Team @ Home Team, awayPrice, homePrice[, N]` (N = neutral site), games not yet
   started only, FanDuel names exactly.
 
