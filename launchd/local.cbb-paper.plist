@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Daily 10:00 AM paper run of cbb_paper.py (settle, log, report). Paper only: it places no bets.
+  Daily 10:00 AM paper run: run_daily.sh runs cbb_paper.py (men's), then cbbw_paper.py (women's),
+  each settle, log, report, with a header line for each in data/cbb_paper.log. Paper only: no bets.
   __REPO__ is replaced with this folder's path at install time; see README.md ("CBB paper test").
   If the Mac is asleep at 10:00, launchd runs the job when it wakes.
 -->
@@ -11,8 +12,8 @@
   <string>local.cbb-paper</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__REPO__/.venv/bin/python</string>
-    <string>__REPO__/cbb_paper.py</string>
+    <string>/bin/bash</string>
+    <string>__REPO__/launchd/run_daily.sh</string>
   </array>
   <key>WorkingDirectory</key>
   <string>__REPO__</string>

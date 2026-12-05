@@ -70,11 +70,26 @@ efficiency model and Torvik's pre-game number). Games involving an Illinois scho
 **and** flagged favorites (pick priced below even money) are winning at or above the model's average
 predicted probability for them. Until then it says how many flagged games are still needed.
 
-To run it automatically at 10:00 AM, install the launch agent (from this folder):
+### Women's version (`cbbw_paper.py`)
+
+The same test on the D1 **women's** slate: same modes, columns, flag rule, Illinois exclusion, report and
+unlock rule, written to `data/cbbw_paper.csv`. Ratings are Torvik's women's files
+(`barttorvik.com/ncaaw/{SEASON}_team_results.csv` and `_super_sked.csv`, same fetch rules), prices are the
+Odds API's `basketball_wncaab` (`fd_odds.py` sport `wncaab`, 2 requests per log), and scores come from
+ESPN's women's scoreboard. Women's home court (2.7) and margin SD (11.7) are documented at the top of the
+file; the men's constants in `cbb_check.py` are unchanged.
+
+```bash
+cd "/path/to/this/repo" && .venv/bin/python cbbw_paper.py
+```
+
+To run both automatically at 10:00 AM (men's, then women's, via `launchd/run_daily.sh`), install the
+launch agent (from this folder):
 
 ```bash
 sed "s|__REPO__|$PWD|g" launchd/local.cbb-paper.plist > ~/Library/LaunchAgents/local.cbb-paper.plist && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.cbb-paper.plist
 ```
 
-Output goes to `data/cbb_paper.log`. Remove it with
+Both runs append to `data/cbb_paper.log`, each under its own `=====` header line. To reload after
+editing the plist, run the remove command below and then the install command again. Remove it with
 `launchctl bootout gui/$(id -u)/local.cbb-paper && rm ~/Library/LaunchAgents/local.cbb-paper.plist`.

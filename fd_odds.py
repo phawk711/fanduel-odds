@@ -37,6 +37,7 @@ SPORTS = {
     "nhl": "icehockey_nhl",
     "ncaaf": "americanfootball_ncaaf",
     "ncaab": "basketball_ncaab",
+    "wncaab": "basketball_wncaab",
     "mlb": "baseball_mlb",
     "epl": "soccer_epl",
 }

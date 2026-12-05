@@ -19,7 +19,7 @@ Your job is to run `fd_odds.py`, show him the results and send him the CSV.
      ("Kentucky" = Kentucky Wildcats, not Eastern Kentucky). If the tool says a name is ambiguous it has
      spent no requests: re-run with the fuller name (e.g. "Los Angeles Lakers") and say which you picked.
    - "how many requests left", "budget" → `python3 fd_odds.py budget`
-   - Sports: nfl, nba, nhl, ncaaf, ncaab, mlb, epl. Props only for nfl, ncaaf, nba, ncaab, nhl.
+   - Sports: nfl, nba, nhl, ncaaf, ncaab, wncaab (women's college basketball), mlb, epl. Props only for nfl, ncaaf, nba, ncaab, nhl.
 2. Run it. Then reply in this order:
    - a short summary first;
    - the table as markdown, trimmed to what he asked about;
@@ -31,7 +31,8 @@ Your job is to run `fd_odds.py`, show him the results and send him the CSV.
 - **Never run `cbb_check.py` in a cloud session.** It downloads Bart Torvik's files from barttorvik.com, and that
   site's robots.txt blocks Anthropic's agents (`ClaudeBot`, `anthropic-ai`) from the whole site. Paul runs it on
   his Mac. In a cloud session, only build `games.txt` from `fd_odds.py board ncaab --today` and print it for him.
-- The same applies to `cbb_paper.py` (daily paper test; it imports cbb_check.py and fetches the same files).
+- The same applies to `cbb_paper.py` and `cbbw_paper.py` (daily men's and women's paper tests; they import
+  cbb_check.py and fetch the same site's files).
 - `games.txt` format: `Away Team @ Home Team, awayPrice, homePrice[, N]` (N = neutral site), games not yet
   started only, FanDuel names exactly.
 

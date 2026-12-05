@@ -55,6 +55,23 @@ FAV_BAND = (-300, -150)          # flagged favorites "priced -150 to -300", incl
 ESPN_SCOREBOARD = ("https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/"
                    "scoreboard?dates={ymd}&groups=50&limit=500")
 
+
+class League:
+    """Everything that differs between the men's and women's paper tests. cbbw_paper.py builds a
+    women's League and calls the functions below with it; every function defaults to MEN."""
+    def __init__(self, prog, sport, csv_path, espn_scoreboard, torvik_prefix="", torvik_cache_prefix="",
+                 torvik_label="", hca=None, sd=None, extra_aliases=None, extra_mascots=None):
+        self.prog, self.sport, self.csv_path, self.espn_scoreboard = prog, sport, csv_path, espn_scoreboard
+        self.torvik_prefix, self.torvik_cache_prefix, self.torvik_label = torvik_prefix, torvik_cache_prefix, torvik_label
+        self.hca, self.sd = hca, sd            # None = cbb_check.py's HOME_COURT / MARGIN_SD
+        self.extra_aliases, self.extra_mascots = extra_aliases, extra_mascots
+
+    def matcher(self, ratings):
+        return cbb.Matcher(ratings, self.extra_aliases, self.extra_mascots)
+
+
+MEN = League("cbb_paper", "ncaab", CSV_PATH, ESPN_SCOREBOARD)
+
 COLS = ["date", "game_id", "tip_ct", "game", "away", "home", "neutral",
         "model_fav", "model_prob_fav", "market_prob_fav",
         "pick", "pick_ml", "pick_model_prob", "pick_market_prob", "edge_pts", "flag", "excluded",
@@ -65,21 +82,23 @@ BAD_MATCH_NOTE = "bad team match"   # rows voided by --rematch; --log may log th
 
 
 # ----------------------------------------------------------------------------- csv store
-def read_rows():
-    if not os.path.exists(CSV_PATH):
+def read_rows(lg=None):
+    path = (lg or MEN).csv_path
+    if not os.path.exists(path):
         return []
-    with open(CSV_PATH, newline="", encoding="utf-8") as f:
+    with open(path, newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
 
 
-def write_rows(rows):
-    os.makedirs(os.path.dirname(CSV_PATH), exist_ok=True)
-    tmp = CSV_PATH + ".tmp"
+def write_rows(rows, lg=None):
+    path = (lg or MEN).csv_path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
     with open(tmp, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=COLS, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
-    os.replace(tmp, CSV_PATH)
+    os.replace(tmp, path)
 
 
 def is_true(v):
@@ -105,15 +124,16 @@ def profit(price, stake=STAKE):
 
 
 # ----------------------------------------------------------------------------- --log
-def fanduel_today():
-    """Today's (Chicago date) NCAAB games with FanDuel h2h + spreads, via fd_odds.py's API client."""
+def fanduel_today(lg=None):
+    """Today's (Chicago date) games with FanDuel h2h + spreads, via fd_odds.py's API client."""
+    lg = lg or MEN
     today_ct = fd.now_ct().date()
     day_start_ct = fd.now_ct().replace(hour=0, minute=0, second=0, microsecond=0)
     params = dict(fd.BASE_PARAMS, markets="h2h,spreads",
                   commenceTimeFrom=day_start_ct.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                   commenceTimeTo=(day_start_ct + timedelta(days=1)).astimezone(timezone.utc)
                   .strftime("%Y-%m-%dT%H:%M:%SZ"))
-    games, headers = fd.api_get(f"/v4/sports/{fd.sport_key('ncaab')}/odds", params)
+    games, headers = fd.api_get(f"/v4/sports/{fd.sport_key(lg.sport)}/odds", params)
     out = []
     for g in games or []:
         start = fd.to_chicago(fd.parse_utc(g["commence_time"]))
@@ -135,10 +155,11 @@ def fanduel_today():
     return sorted(out, key=lambda r: r["start"]), headers
 
 
-def do_log():
+def do_log(lg=None):
+    lg = lg or MEN
     print("== LOG ==")
     try:
-        ratings, proj, lines, _ = cbb.load_torvik(max_age_hours=TORVIK_MAX_AGE_HOURS)
+        ratings, proj, lines, _ = cbb.load_torvik(max_age_hours=TORVIK_MAX_AGE_HOURS, **_torvik_kw(lg))
     except cbb.RobotsDisallowed as e:
         print(f"  Torvik: {e}. Nothing logged.")
         return
@@ -152,17 +173,17 @@ def do_log():
               "and the Torvik number to Barthag log5.")
 
     try:
-        slate, _ = fanduel_today()
+        slate, _ = fanduel_today(lg)
     except fd.OddsError as e:
         print(f"  FanDuel prices unavailable: {e}. Nothing logged.")
         return
 
-    rows = read_rows()
+    rows = read_rows(lg)
     today = date.today().isoformat()
     # a row voided for a wrong team match does not count as logged, so that game can be logged again
     seen = {(r["date"], r["game_id"]) for r in rows
             if not (r.get("status") == "void" and (r.get("note") or "").startswith(BAD_MATCH_NOTE))}
-    matcher = cbb.Matcher(ratings)
+    matcher = lg.matcher(ratings)
     logged, skipped = [], OrderedDict(started=[], no_price=[], unmatched=[], already=[])
 
     for s in slate:
@@ -178,7 +199,7 @@ def do_log():
             continue
         g = {"away": s["away"], "home": s["home"], "away_price": s["away_ml"],
              "home_price": s["home_ml"], "neutral": False}
-        e = cbb.evaluate_game(g, ratings, proj, matcher, allow_illinois=True)
+        e = cbb.evaluate_game(g, ratings, proj, matcher, allow_illinois=True, hca=lg.hca, sd=lg.sd)
         if e["skip"]:
             skipped["unmatched"].append(f"{label} ({e['skip']})")
             continue
@@ -220,8 +241,8 @@ def do_log():
         rows.append(row)
         logged.append(row)
 
-    write_rows(rows)
-    print(f"\n  Logged {len(logged)} game(s) for {today} -> {os.path.relpath(CSV_PATH, HERE)}")
+    write_rows(rows, lg)
+    print(f"\n  Logged {len(logged)} game(s) for {today} -> {os.path.relpath(lg.csv_path, HERE)}")
     if logged:
         print(f"  {'tip CT':6s} {'game':58s} {'pick':20s} {'ML':>6s} {'model':>6s} {'mkt':>6s} "
               f"{'edge':>6s} {'spr mdl/mkt':>12s}  flag")
@@ -241,21 +262,21 @@ def do_log():
 
 
 # ----------------------------------------------------------------------------- --settle
-def espn_events(ymd, cache):
+def espn_events(ymd, cache, lg=None):
     if ymd not in cache:
-        req = urllib.request.Request(ESPN_SCOREBOARD.format(ymd=ymd), headers={"User-Agent": "cbb_paper/1.0"})
+        req = urllib.request.Request((lg or MEN).espn_scoreboard.format(ymd=ymd), headers={"User-Agent": "cbb_paper/1.0"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             cache[ymd] = json.load(resp).get("events", [])
     return cache[ymd]
 
 
-def espn_game(row, matcher, cache):
+def espn_game(row, matcher, cache, lg=None):
     """Find the row's game on ESPN (tip date, then the next day for late tips). Returns
     (state, {torvik_name: score}) where state is 'final', 'void', 'pending' or 'notfound'."""
     want = {row["home_torvik"], row["away_torvik"]}
     tip = datetime.strptime(row["tip_ct"], "%Y-%m-%d %H:%M")
     for d in (tip.date(), tip.date() + timedelta(days=1)):
-        for ev in espn_events(d.strftime("%Y%m%d"), cache):
+        for ev in espn_events(d.strftime("%Y%m%d"), cache, lg):
             comp = (ev.get("competitions") or [{}])[0]
             teams = {}
             for c in comp.get("competitors", []):
@@ -278,21 +299,26 @@ def espn_game(row, matcher, cache):
     return "notfound", {}
 
 
-def names_matcher():
+def _torvik_kw(lg):
+    return dict(prefix=lg.torvik_prefix, cache_prefix=lg.torvik_cache_prefix, label=lg.torvik_label)
+
+
+def names_matcher(lg=None):
     """Team-name matching only needs Torvik's team list: use whatever ratings file is cached
     (any age), and download only if there is none at all."""
-    text, _ = cbb.fetch(f"{cbb.BASE}/{cbb.SEASON}_team_results.csv", f"{cbb.SEASON}_team_results.csv",
-                        max_age_hours=24 * 365)
-    return cbb.Matcher(cbb.load_ratings(text)[0])
+    lg = lg or MEN
+    text, _ = cbb.fetch(f"{cbb.BASE}/{lg.torvik_prefix}{cbb.SEASON}_team_results.csv",
+                        f"{lg.torvik_cache_prefix}{cbb.SEASON}_team_results.csv", max_age_hours=24 * 365)
+    return lg.matcher(cbb.load_ratings(text)[0])
 
 
-def do_rematch():
+def do_rematch(lg=None):
     """Re-check every row's FanDuel names against the current matcher. A row whose stored Torvik
     team differs is voided (it never counts) with a note; if the game hasn't tipped, the next
     --log logs it again with the right teams."""
     print("== REMATCH ==")
-    rows = read_rows()
-    matcher = names_matcher()
+    rows = read_rows(lg)
+    matcher = names_matcher(lg)
     voided = 0
     for r in rows:
         if r.get("status") == "void":
@@ -307,27 +333,27 @@ def do_rematch():
                      note=f"{BAD_MATCH_NOTE}: " + "; ".join(wrong))
             voided += 1
             print(f"  void {r['date']} {r['game']}: " + "; ".join(wrong))
-    write_rows(rows)
+    write_rows(rows, lg)
     print(f"  {voided} row(s) voided; {len(rows)} checked.")
 
 
-def do_settle():
+def do_settle(lg=None):
     print("== SETTLE ==")
-    rows = read_rows()
+    rows = read_rows(lg)
     todo = [r for r in rows if r.get("status") == "open"
             and datetime.strptime(r["tip_ct"], "%Y-%m-%d %H:%M") < datetime.now()]
     if not todo:
         print("  Nothing to settle.")
         return
     try:
-        matcher = names_matcher()
+        matcher = names_matcher(lg)
     except Exception as e:  # noqa: BLE001
         print(f"  Can't load Torvik team names to match ESPN ({e}); nothing settled.")
         return
     cache, done, waiting, missing = {}, 0, 0, []
     for r in todo:
         try:
-            state, scores = espn_game(r, matcher, cache)
+            state, scores = espn_game(r, matcher, cache, lg)
         except Exception as e:  # noqa: BLE001
             print(f"  ESPN scoreboard unavailable ({type(e).__name__}); stopping, rows stay open.")
             break
@@ -353,7 +379,7 @@ def do_settle():
             r["fav_won"] = winner == r["model_fav"]
         r["status"] = "final"
         done += 1
-    write_rows(rows)
+    write_rows(rows, lg)
     print(f"  Settled {done}; {waiting} not final yet (left open).")
     if missing:
         print(f"  {len(missing)} not found on ESPN (left open): " + "; ".join(missing[:6])
@@ -371,9 +397,9 @@ def _record(rs):
     return w, l, p, pnl, roi
 
 
-def do_report():
+def do_report(lg=None):
     print("== REPORT (paper only) ==")
-    rows = read_rows()
+    rows = read_rows(lg)
     if not rows:
         print("  No games logged yet.")
         print(f"UNLOCK: NO - 0 flagged games settled, {UNLOCK_MIN_FLAGGED} to go.")
@@ -434,8 +460,9 @@ def do_report():
 
 
 # ----------------------------------------------------------------------------- main
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def main(lg=None, doc=None):
+    lg = lg or MEN
+    ap = argparse.ArgumentParser(description=doc or __doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--log", action="store_true", help="log today's slate")
     ap.add_argument("--settle", action="store_true", help="settle finished games")
     ap.add_argument("--report", action="store_true", help="print the record and the UNLOCK line")
@@ -444,18 +471,18 @@ def main():
     a = ap.parse_args()
     if not (a.log or a.settle or a.report or a.rematch):
         a.settle = a.log = a.report = True
-    print(f"cbb_paper  {datetime.now():%Y-%m-%d %H:%M}  (paper only: no bets are placed)\n")
+    print(f"{lg.prog}  {datetime.now():%Y-%m-%d %H:%M}  (paper only: no bets are placed)\n")
     if a.rematch:
-        do_rematch()
+        do_rematch(lg)
         print()
     if a.settle:
-        do_settle()
+        do_settle(lg)
         print()
     if a.log:
-        do_log()
+        do_log(lg)
         print()
     if a.report:
-        do_report()
+        do_report(lg)
 
 
 if __name__ == "__main__":

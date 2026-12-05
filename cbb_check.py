@@ -418,11 +418,11 @@ class Matcher:
     ("Duke Blue Devils" -> "duke"). There is no prefix, substring or fuzzy matching: a name that
     resolves no other way is reported unmatched, never guessed.
     """
-    def __init__(self, ratings):
+    def __init__(self, ratings, extra_aliases=None, extra_mascots=None):
         self.ratings = ratings
         self.keys = {key(t): t for t in ratings}
-        self.aliases = {key(k): key(v) for k, v in ALIASES.items()}
-        self.mascots = {key(m) for m in MASCOTS}
+        self.aliases = {key(k): key(v) for k, v in {**ALIASES, **(extra_aliases or {})}.items()}
+        self.mascots = {key(m) for m in [*MASCOTS, *(extra_mascots or [])]}
 
     def candidates(self, name):
         k = key(name)
@@ -444,16 +444,18 @@ class Matcher:
 
 
 # ----------------------------------------------------------------------------- the model
-def our_prob(home, away, ratings, neutral=False):
-    """Home win probability from efficiency margin."""
+def our_prob(home, away, ratings, neutral=False, hca=None, sd=None):
+    """Home win probability from efficiency margin. hca/sd default to HOME_COURT/MARGIN_SD."""
+    hca = HOME_COURT if hca is None else hca
+    sd = MARGIN_SD if sd is None else sd
     avg_oe = sum(v["oe"] for v in ratings.values()) / len(ratings)
     avg_t = sum(v["tempo"] for v in ratings.values()) / len(ratings)
     h, a = ratings[home], ratings[away]
     poss = h["tempo"] * a["tempo"] / avg_t
     home_pts = (h["oe"] * a["de"] / avg_oe) * poss / 100.0
     away_pts = (a["oe"] * h["de"] / avg_oe) * poss / 100.0
-    margin = home_pts - away_pts + (0.0 if neutral else HOME_COURT)
-    return phi(margin / MARGIN_SD), margin, home_pts, away_pts
+    margin = home_pts - away_pts + (0.0 if neutral else hca)
+    return phi(margin / sd), margin, home_pts, away_pts
 
 
 def log5(pa, pb):
@@ -462,8 +464,10 @@ def log5(pa, pb):
     return (pa - pa * pb) / (pa + pb - 2 * pa * pb) if (pa + pb - 2 * pa * pb) else 0.5
 
 
-def torvik_barthag_prob(home, away, ratings, neutral=False):
+def torvik_barthag_prob(home, away, ratings, neutral=False, hca=None, sd=None):
     """Torvik-style estimate: Barthag log5, then home court applied in margin space."""
+    hca = HOME_COURT if hca is None else hca
+    sd = MARGIN_SD if sd is None else sd
     hb, ab = ratings[home]["barthag"], ratings[away]["barthag"]
     p = log5(hb, ab)
     if p is None:
@@ -473,7 +477,7 @@ def torvik_barthag_prob(home, away, ratings, neutral=False):
     # convert to margin, add HCA, convert back
     p = min(max(p, 1e-4), 1 - 1e-4)
     z = math.sqrt(2) * _erfinv(2 * p - 1)
-    return phi((z * MARGIN_SD + HOME_COURT) / MARGIN_SD)
+    return phi((z * sd + hca) / sd)
 
 
 def _erfinv(y):
@@ -577,32 +581,35 @@ def parse_games(args_games, path):
 
 
 # ----------------------------------------------------------------------------- importable pieces
-def load_torvik(refresh=False, max_age_hours=None):
+def load_torvik(refresh=False, max_age_hours=None, prefix="", cache_prefix="", label=""):
     """
     Ratings plus Torvik's schedule/projections, from cache or barttorvik.com (see fetch()).
     Returns (ratings, proj, lines, ratings_text): `lines` are the status lines main() prints.
     proj is {} if super_sked is unavailable; ratings failing raises.
+    prefix/cache_prefix/label select another league, e.g. women's: "ncaaw/", "ncaaw_", "women's ".
     """
     lines = []
-    text, how = fetch(f"{BASE}/{SEASON}_team_results.csv", f"{SEASON}_team_results.csv", refresh, max_age_hours)
+    text, how = fetch(f"{BASE}/{prefix}{SEASON}_team_results.csv", f"{cache_prefix}{SEASON}_team_results.csv",
+                      refresh, max_age_hours)
     ratings, info = load_ratings(text)
-    lines.append(f"Torvik season {SEASON} ratings: {how}; {info}")
+    lines.append(f"Torvik {label}season {SEASON} ratings: {how}; {info}")
     proj = {}
     try:
-        ptext, phow = fetch(f"{BASE}/{SEASON}_super_sked.csv", f"{SEASON}_super_sked.csv", refresh, max_age_hours)
+        ptext, phow = fetch(f"{BASE}/{prefix}{SEASON}_super_sked.csv", f"{cache_prefix}{SEASON}_super_sked.csv",
+                            refresh, max_age_hours)
         proj = load_projections(ptext)
         dstr = f"{date.today().month}/{date.today().day}/{date.today().year % 100}"
         n_today = sum(1 for k in proj if k[0] == dstr)
         n_neu = sum(1 for k, v in proj.items() if k[0] == dstr and v["neutral"])
-        lines.append(f"Torvik schedule (super_sked): {phow}; {len(proj)} game rows parsed, {n_today} today "
+        lines.append(f"Torvik {label}schedule (super_sked): {phow}; {len(proj)} game rows parsed, {n_today} today "
                      f"({n_neu} neutral). Site and Torvik number come from here; unlisted games use games.txt N "
                      f"and Barthag log5")
     except Exception as e:  # noqa: BLE001
-        lines.append(f"Torvik schedule (super_sked): unavailable ({e}); using games.txt N flags and Barthag log5")
+        lines.append(f"Torvik {label}schedule (super_sked): unavailable ({e}); using games.txt N flags and Barthag log5")
     return ratings, proj, lines, text
 
 
-def evaluate_game(g, ratings, proj, matcher, when=None, allow_illinois=False):
+def evaluate_game(g, ratings, proj, matcher, when=None, allow_illinois=False, hca=None, sd=None):
     """
     Run the model on one game dict {"away","home","away_price","home_price","neutral"}.
     Site comes from Torvik's schedule when the game is listed there (see torvik_lookup); a true
@@ -638,11 +645,11 @@ def evaluate_game(g, ratings, proj, matcher, when=None, allow_illinois=False):
         return {"skip": "Illinois school (house rule)", "illinois": True, "label": label, "g": g,
                 "h": h, "aw": aw}
 
-    p_home, margin, hp, apts = our_prob(h, aw, ratings, g["neutral"])
+    p_home, margin, hp, apts = our_prob(h, aw, ratings, g["neutral"], hca, sd)
     t_home = tsk["p_home"] if tsk else None
     src = "super_sked"
     if t_home is None:
-        t_home = torvik_barthag_prob(h, aw, ratings, g["neutral"])
+        t_home = torvik_barthag_prob(h, aw, ratings, g["neutral"], hca, sd)
         src = "barthag"
     return {"skip": None, "illinois": illinois, "g": g, "label": label, "h": h, "aw": aw,
             "hhow": hhow, "ahow": ahow,
