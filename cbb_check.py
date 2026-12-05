@@ -35,7 +35,6 @@ Rules baked in (from the tracker):
 
 import argparse
 import csv
-import difflib
 import io
 import json
 import math
@@ -43,6 +42,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from datetime import date
 
 def _season_label(d=None):
@@ -82,6 +82,27 @@ ALIASES = {
     "miami hurricanes": "miami fl",
     "uic": "illinois chicago", "uic flames": "illinois chicago",
     "loyola chi": "loyola chicago", "loyola (chi)": "loyola chicago",
+    # exact-or-alias matching (Dec 2026): FanDuel and ESPN spellings that need an explicit entry
+    "south carolina upstate": "usc upstate", "sc upstate": "usc upstate", "usc upstate": "usc upstate",
+    "florida intl": "fiu", "florida international": "fiu",
+    "n colorado": "northern colorado", "northern colorado": "northern colorado",
+    "texas a&m-cc": "texas a&m corpus chris", "texas a&m-corpus christi": "texas a&m corpus chris",
+    "texas a&m corpus christi": "texas a&m corpus chris",
+    "fort wayne": "purdue fort wayne", "purdue fw": "purdue fort wayne", "purdue fort wayne": "purdue fort wayne",
+    "gw": "george washington", "g washington": "george washington", "george washington": "george washington",
+    "ul monroe": "louisiana monroe", "louisiana monroe": "louisiana monroe",
+    "iupui": "iu indy", "iu indianapolis": "iu indy", "iu indy": "iu indy",
+    "se louisiana": "southeastern louisiana", "southeastern louisiana": "southeastern louisiana",
+    "boston univ.": "boston university", "boston u": "boston university", "boston university": "boston university",
+    "pennsylvania": "penn", "penn": "penn",
+    "mcneese": "mcneese st.", "mcneese state": "mcneese st.",
+    "tennessee state": "tennessee st.", "tennessee st": "tennessee st.",
+    "grambling": "grambling st.", "grambling state": "grambling st.",
+    "sam houston": "sam houston st.", "sam houston state": "sam houston st.",
+    "mt. st. mary's": "mount st. mary's", "queens university": "queens", "st. thomas (mn)": "st. thomas",
+    "kansas city": "umkc", "california baptist": "cal baptist", "lsu new orleans": "new orleans",
+    "long island university": "liu", "long island": "liu", "nicholls": "nicholls st.", "seattle u": "seattle",
+    "ualbany": "albany", "ut martin": "tennessee martin",
     "miami oh": "miami oh", "miami (oh)": "miami oh", "miami ohio": "miami oh",
     "saint marys": "saint mary's", "st marys": "saint mary's",
     "st johns": "st. john's", "saint johns": "st. john's",
@@ -110,25 +131,39 @@ ALIASES = {
     "nc state wolfpack": "n.c. state",
 }
 
-MASCOT_WORDS = {
-    # last words FanDuel appends; stripped progressively, so this list only speeds matching
-    "aggies", "badgers", "bears", "bearcats", "blue", "devils", "boilermakers", "bruins", "buckeyes",
-    "bulldogs", "cardinals", "cardinal", "cavaliers", "cougars", "cowboys", "crimson", "tide",
-    "cyclones", "demons", "ducks", "eagles", "fighting", "irish", "illini", "friars", "gators",
-    "gaels", "hawkeyes", "hoosiers", "hoyas", "huskies", "hurricanes", "jayhawks", "knights",
-    "longhorns", "mountaineers", "musketeers", "nittany", "lions", "orange", "panthers", "pirates",
-    "rams", "razorbacks", "rebels", "red", "storm", "sooners", "spartans", "sun", "tar", "heels",
-    "tigers", "trojans", "volunteers", "wildcats", "wolfpack", "wolverines", "yellow", "jackets",
-    "terrapins", "gamecocks", "miners", "lobos", "waves", "roadrunners", "mavericks", "bobcats",
-    "golden", "gophers", "flames", "owls", "bluejays", "horned", "frogs", "cornhuskers", "seminoles",
-    "racers", "flyers", "billikens", "dukes", "explorers", "hawks", "bison", "coyotes", "jackrabbits",
-    "lopes", "runnin", "rebels", "buffaloes", "utes", "beavers", "vandals", "broncos", "falcons",
-    "colonels", "catamounts", "keydets", "moccasins", "paladins", "phoenix", "privateers", "peacocks",
-    "greyhounds", "mocs", "minutemen", "retrievers", "seawolves", "anteaters", "highlanders",
-    "matadors", "titans", "tritons", "toreros", "dons", "zags", "pilots", "lumberjacks", "vikings",
-    "thunderbirds", "trailblazers", "hornets", "beach", "antelopes", "jaguars", "leathernecks",
-    "redbirds", "salukis", "braves", "ramblers", "blue demons", "bluedemons",
-}
+# Team nicknames, from ESPN's team list (its mascot field) plus FanDuel's variants. A name may be
+# tried without ONE of these as a trailing phrase; nothing else is ever dropped (see Matcher).
+MASCOTS = [
+    "49ers", "Aggies", "Anteaters", "Antelopes", "Argonauts", "Aztecs", "Badgers", "Beach", "Beacons",
+    "Bearcats", "Bearkats", "Bears", "Beavers", "Bengals", "Big Green", "Big Red", "Billikens", "Bison",
+    "Bisons", "Black Bears", "Black Knights", "Blazers", "Blue Demons", "Blue Devils", "Blue Hens",
+    "Blue Hose", "Blue Raiders", "Bluejays", "Bobcats", "Boilermakers", "Bonnies", "Braves", "Broncos",
+    "Broncs", "Bruins", "Buccaneers", "Buckeyes", "Buffaloes", "Bulldogs", "Bulls", "Cardinal",
+    "Cardinals", "Catamounts", "Cavaliers", "Chanticleers", "Chargers", "Chippewas", "Colonels",
+    "Colonials", "Commodores", "Cornhuskers", "Cougars", "Cowboys", "Coyotes", "Crimson", "Crimson Tide",
+    "Crusaders", "Cyclones", "Delta Devils", "Demon Deacons", "Demons", "Dolphins", "Dons", "Dragons",
+    "Ducks", "Dukes", "Eagles", "Explorers", "Falcons", "Fighting Camels", "Fighting Hawks",
+    "Fighting Illini", "Fighting Irish", "Flames", "Flyers", "Friars", "Gaels", "Gamecocks", "Gators",
+    "Gauchos", "Golden Bears", "Golden Eagles", "Golden Flashes", "Golden Gophers", "Golden Griffins",
+    "Golden Grizzlies", "Golden Hurricane", "Golden Lions", "Golden Panthers", "Governors", "Great Danes",
+    "Green Wave", "Greyhounds", "Grizzlies", "Hatters", "Hawkeyes", "Hawks", "Highlanders", "Hilltoppers",
+    "Hokies", "Hoosiers", "Horned Frogs", "Hornets", "Hoyas", "Hurricanes", "Huskies", "Islanders",
+    "Jackrabbits", "Jaguars", "Jaspers", "Jayhawks", "Kangaroos", "Keydets", "Knights", "Lakers",
+    "Lancers", "Leathernecks", "Leopards", "Lions", "Lobos", "Longhorns", "Lopes", "Lumberjacks",
+    "Mastodons", "Matadors", "Mavericks", "Mean Green", "Midshipmen", "Miners", "Minutemen", "Mocs",
+    "Monarchs", "Mountain Hawks", "Mountaineers", "Musketeers", "Mustangs", "Nittany Lions", "Norse",
+    "Orange", "Ospreys", "Owls", "Paladins", "Panthers", "Patriots", "Peacocks", "Penguins", "Phoenix",
+    "Pilots", "Pioneers", "Pirates", "Pride", "Privateers", "Purple Aces", "Purple Eagles", "Quakers",
+    "Racers", "Ragin' Cajuns", "Raiders", "Rainbow Warriors", "Ramblers", "Rams", "Rattlers",
+    "Razorbacks", "Rebels", "Red Foxes", "Red Raiders", "Red Storm", "Red Wolves", "RedHawks", "Redbirds",
+    "Redhawks", "Retrievers", "Revolutionaries", "River Hawks", "Roadrunners", "Rockets", "Roos",
+    "Royals", "Runnin' Bulldogs", "Saints", "Salukis", "Scarlet Knights", "Screaming Eagles", "Seahawks",
+    "Seawolves", "Seminoles", "Sharks", "Shockers", "Skyhawks", "Sooners", "Spartans", "Spiders", "Stags",
+    "Sun Devils", "Sycamores", "Tar Heels", "Terrapins", "Terriers", "Texans", "Thunderbirds",
+    "Thundering Herd", "Tigers", "Titans", "Tommies", "Toreros", "Trailblazers", "Tribe", "Tritons",
+    "Trojans", "Utes", "Vandals", "Vaqueros", "Vikings", "Volunteers", "Warhawks", "Warriors", "Waves",
+    "Wildcats", "Wolf Pack", "Wolfpack", "Wolverines", "Wolves", "Yellow Jackets", "Zips",
+]
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -141,8 +176,12 @@ def norm(s):
 
 
 def key(s):
-    """Loose key: drop punctuation and the word 'state'->'st.' normalization both ways."""
+    """Normalized key: accents folded, hyphens as spaces, punctuation dropped, 'St.'/'St' -> 'state',
+    'Saint' -> 'st'. Both FanDuel/ESPN names and Torvik names go through this."""
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
     s = norm(s)
+    s = re.sub(r"[-\u2010-\u2015]", " ", s)
     s = s.replace("st.", "state").replace(" st ", " state ")
     s = re.sub(r"[^a-z0-9 ]", "", s)
     s = re.sub(r"\bsaint\b", "st", s)
@@ -373,40 +412,34 @@ def load_ratings(text):
 
 # ----------------------------------------------------------------------------- team matching
 class Matcher:
+    """
+    FanDuel / ESPN name -> Torvik team, by exact normalized match or an explicit ALIASES entry only.
+    Each name is tried as given and with one trailing nickname from MASCOTS removed
+    ("Duke Blue Devils" -> "duke"). There is no prefix, substring or fuzzy matching: a name that
+    resolves no other way is reported unmatched, never guessed.
+    """
     def __init__(self, ratings):
         self.ratings = ratings
         self.keys = {key(t): t for t in ratings}
+        self.aliases = {key(k): key(v) for k, v in ALIASES.items()}
+        self.mascots = {key(m) for m in MASCOTS}
+
+    def candidates(self, name):
+        k = key(name)
+        out = [(k, "exact")]
+        words = k.split()
+        for n in (3, 2, 1):
+            if len(words) > n and " ".join(words[-n:]) in self.mascots:
+                out.append((" ".join(words[:-n]), "exact-mascot"))
+        return out
 
     def match(self, name):
         """Returns (torvik_name, how) or (None, reason)."""
-        n = norm(name)
-        n = re.sub(r"\((\w+)\)", r"\1", n)          # "miami (fl)" -> "miami fl"
-        n = re.sub(r"\s+", " ", n).strip()
-        if n in ALIASES:
-            cand = key(ALIASES[n])
+        for cand, how in self.candidates(name):
+            if cand in self.aliases and self.aliases[cand] in self.keys:
+                return self.keys[self.aliases[cand]], "alias"
             if cand in self.keys:
-                return self.keys[cand], "alias"
-        k = key(n)
-        if k in self.keys:
-            return self.keys[k], "exact"
-        words = k.split()
-        # strip trailing mascot words one at a time
-        for cut in range(1, min(4, len(words))):
-            short = " ".join(words[:-cut])
-            if short in ALIASES and key(ALIASES[short]) in self.keys:
-                return self.keys[key(ALIASES[short])], "alias"
-            if short in self.keys:
-                return self.keys[short], f"prefix(-{cut})"
-        # fuzzy, only on the de-mascoted prefix, high bar
-        best = None
-        for cut in range(0, min(4, len(words))):
-            short = " ".join(words[: len(words) - cut]) if cut else k
-            hits = difflib.get_close_matches(short, list(self.keys), n=1, cutoff=0.88)
-            if hits:
-                best = (self.keys[hits[0]], f"fuzzy({short!r}->{hits[0]!r})")
-                break
-        if best:
-            return best
+                return self.keys[cand], how
         return None, "no match (non-D1, or add to ALIASES)"
 
 

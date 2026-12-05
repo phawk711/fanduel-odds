@@ -14,6 +14,9 @@ Modes (no arguments = --settle, then --log, then --report, in that order):
              win / loss (void if the game was canceled or postponed), and P&L at a flat $10.
              Games that are not final are left open.
   --report   record, ROI, calibration, the -150 to -300 favorite record, and the UNLOCK line.
+  --rematch  (only when asked for) re-check every row's team names with the current matcher and
+             void any row that was matched to the wrong team; --log then logs that game again
+             if it hasn't tipped. Void rows never count in the report.
 
 Definitions (also in README.md):
   model prob   the number cbb_check.py bets on: per side, the lower of "ours" (efficiency model)
@@ -57,7 +60,8 @@ COLS = ["date", "game_id", "tip_ct", "game", "away", "home", "neutral",
         "pick", "pick_ml", "pick_model_prob", "pick_market_prob", "edge_pts", "flag", "excluded",
         "away_ml", "home_ml", "model_spread_home", "market_spread_home",
         "ours_home", "torvik_home", "torvik_source", "away_torvik", "home_torvik", "logged_at",
-        "status", "away_score", "home_score", "fav_won", "result", "pnl"]
+        "status", "away_score", "home_score", "fav_won", "result", "pnl", "note"]
+BAD_MATCH_NOTE = "bad team match"   # rows voided by --rematch; --log may log that game again
 
 
 # ----------------------------------------------------------------------------- csv store
@@ -155,7 +159,9 @@ def do_log():
 
     rows = read_rows()
     today = date.today().isoformat()
-    seen = {(r["date"], r["game_id"]) for r in rows}
+    # a row voided for a wrong team match does not count as logged, so that game can be logged again
+    seen = {(r["date"], r["game_id"]) for r in rows
+            if not (r.get("status") == "void" and (r.get("note") or "").startswith(BAD_MATCH_NOTE))}
     matcher = cbb.Matcher(ratings)
     logged, skipped = [], OrderedDict(started=[], no_price=[], unmatched=[], already=[])
 
@@ -272,6 +278,39 @@ def espn_game(row, matcher, cache):
     return "notfound", {}
 
 
+def names_matcher():
+    """Team-name matching only needs Torvik's team list: use whatever ratings file is cached
+    (any age), and download only if there is none at all."""
+    text, _ = cbb.fetch(f"{cbb.BASE}/{cbb.SEASON}_team_results.csv", f"{cbb.SEASON}_team_results.csv",
+                        max_age_hours=24 * 365)
+    return cbb.Matcher(cbb.load_ratings(text)[0])
+
+
+def do_rematch():
+    """Re-check every row's FanDuel names against the current matcher. A row whose stored Torvik
+    team differs is voided (it never counts) with a note; if the game hasn't tipped, the next
+    --log logs it again with the right teams."""
+    print("== REMATCH ==")
+    rows = read_rows()
+    matcher = names_matcher()
+    voided = 0
+    for r in rows:
+        if r.get("status") == "void":
+            continue
+        wrong = []
+        for side in ("away", "home"):
+            t, _ = matcher.match(r[side])
+            if t != r[f"{side}_torvik"]:
+                wrong.append(f"{r[side]} was {r[side + '_torvik']}, should be {t or 'unmatched'}")
+        if wrong:
+            r.update(status="void", result="void", pnl="0.00", fav_won="",
+                     note=f"{BAD_MATCH_NOTE}: " + "; ".join(wrong))
+            voided += 1
+            print(f"  void {r['date']} {r['game']}: " + "; ".join(wrong))
+    write_rows(rows)
+    print(f"  {voided} row(s) voided; {len(rows)} checked.")
+
+
 def do_settle():
     print("== SETTLE ==")
     rows = read_rows()
@@ -280,12 +319,8 @@ def do_settle():
     if not todo:
         print("  Nothing to settle.")
         return
-    # Team-name matching only needs Torvik's team list; use whatever ratings file is cached
-    # (any age), and only download if there is none at all.
     try:
-        text, _ = cbb.fetch(f"{cbb.BASE}/{cbb.SEASON}_team_results.csv", f"{cbb.SEASON}_team_results.csv",
-                            max_age_hours=24 * 365)
-        matcher = cbb.Matcher(cbb.load_ratings(text)[0])
+        matcher = names_matcher()
     except Exception as e:  # noqa: BLE001
         print(f"  Can't load Torvik team names to match ESPN ({e}); nothing settled.")
         return
@@ -343,10 +378,12 @@ def do_report():
         print("  No games logged yet.")
         print(f"UNLOCK: NO - 0 flagged games settled, {UNLOCK_MIN_FLAGGED} to go.")
         return
-    live = [r for r in rows if not is_true(r["excluded"])]
+    void = [r for r in rows if r["status"] == "void"]
+    live = [r for r in rows if not is_true(r["excluded"]) and r["status"] != "void"]
     settled = [r for r in live if r["status"] == "final"]
     days = sorted({r["date"] for r in rows})
-    print(f"  Games logged: {len(rows)} ({len(rows) - len(live)} excluded, Illinois)  |  "
+    n_excl = sum(1 for r in rows if is_true(r["excluded"]) and r["status"] != "void")
+    print(f"  Games logged: {len(rows)} ({n_excl} excluded, Illinois; {len(void)} void)  |  "
           f"days of data: {len(days)} ({days[0]} to {days[-1]})  |  settled: {len(settled)}  |  "
           f"open: {sum(1 for r in live if r['status'] == 'open')}")
 
@@ -402,10 +439,15 @@ def main():
     ap.add_argument("--log", action="store_true", help="log today's slate")
     ap.add_argument("--settle", action="store_true", help="settle finished games")
     ap.add_argument("--report", action="store_true", help="print the record and the UNLOCK line")
+    ap.add_argument("--rematch", action="store_true",
+                    help="void rows whose teams the current matcher resolves differently (not part of the default run)")
     a = ap.parse_args()
-    if not (a.log or a.settle or a.report):
+    if not (a.log or a.settle or a.report or a.rematch):
         a.settle = a.log = a.report = True
     print(f"cbb_paper  {datetime.now():%Y-%m-%d %H:%M}  (paper only: no bets are placed)\n")
+    if a.rematch:
+        do_rematch()
+        print()
     if a.settle:
         do_settle()
         print()
