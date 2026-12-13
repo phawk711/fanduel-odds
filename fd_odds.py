@@ -8,6 +8,7 @@ Commands:
   python3 fd_odds.py props <sport> "<team>" [--today] [--player "<name substring>"]
   python3 fd_odds.py alts  <sport> "<team>" [--today]
   python3 fd_odds.py budget
+  python3 fd_odds.py today <sport> [--slot HH:MM] [--first "Team A,Team B"] [--props "<team>"]
 """
 
 import argparse
@@ -500,6 +501,127 @@ def cmd_alts(args):
     write_csv(path, ALT_COLS, out)
 
 
+# --------------------------------------------------------------------------- today (game-day pull)
+TODAY_PROP_MARKETS = ["player_anytime_td", "player_pass_yds", "player_pass_tds", "player_rush_yds",
+                      "player_reception_yds", "player_receptions"]
+
+
+def _hhmm(iso):
+    return to_chicago(parse_utc(iso)).strftime("%H:%M")
+
+
+def _main_lines(game):
+    """(away_ml, home_ml, fav_team, fav_point, fav_price, dog_team, dog_price, total, over, under)."""
+    home, away = game["home_team"], game["away_team"]
+    book = fanduel(game)
+    ml = {o["name"]: o["price"] for o in market(book, "h2h")}
+    sp = {o["name"]: o for o in market(book, "spreads")}
+    tot = {o["name"]: o for o in market(book, "totals")}
+    fav = dog = None
+    if home in sp and away in sp:
+        fav, dog = (home, away) if float(sp[home]["point"]) <= float(sp[away]["point"]) else (away, home)
+    return {
+        "away_ml": ml.get(away), "home_ml": ml.get(home),
+        "fav": fav, "fav_point": sp[fav]["point"] if fav else None, "fav_price": sp[fav]["price"] if fav else None,
+        "dog": dog, "dog_point": sp[dog]["point"] if dog else None, "dog_price": sp[dog]["price"] if dog else None,
+        "total": tot.get("Over", {}).get("point"), "over": tot.get("Over", {}).get("price"),
+        "under": tot.get("Under", {}).get("price"), "has_fd": book is not None,
+    }
+
+
+def cmd_today(args):
+    """Game-day pull: one board call, favorite alt spreads for one kickoff slot, props for one game."""
+    sport = args.sport.lower()
+    sk = sport_key(sport)
+    games, _ = api_get(f"/v4/sports/{sk}/odds", dict(BASE_PARAMS, markets="h2h,spreads,totals"))
+    today = now_ct().date()
+    games = [g for g in games if to_chicago(parse_utc(g["commence_time"])).date() == today]
+    if not games:
+        print(f"No {sport.upper()} games listed today (Chicago time).")
+        return
+    first = [t.strip().lower() for t in (args.first or "").split(",") if t.strip()]
+
+    def prio(g):
+        names = (g["away_team"].lower(), g["home_team"].lower())
+        hit = [i for i, t in enumerate(first) if t in names]
+        return (hit[0] if hit else len(first), g["commence_time"])
+
+    slot = sorted([g for g in games if _hhmm(g["commence_time"]) == args.slot], key=prio)
+    print(f"\n=== {len(slot)} game(s) at {args.slot} CT: moneyline, main spread, favorite alt spreads ===")
+    alt_rows = []
+    for g in slot:
+        L = _main_lines(g)
+        title = f"{g['away_team']} @ {g['home_team']}  ({args.slot} CT)"
+        print(f"\n{title}")
+        if not L["has_fd"]:
+            print("  FanDuel has no odds posted for this game.")
+            continue
+        print(f"  ML: {g['away_team']} {fmt_price(L['away_ml'])} | {g['home_team']} {fmt_price(L['home_ml'])}")
+        if not L["fav"]:
+            print("  No main spread posted.")
+            continue
+        print(f"  Spread: {L['fav']} {fmt_point(L['fav_point'], signed=True)} ({fmt_price(L['fav_price'])}) | "
+              f"{L['dog']} {fmt_point(L['dog_point'], signed=True)} ({fmt_price(L['dog_price'])})")
+        data, _ = api_get(f"/v4/sports/{sk}/events/{g['id']}/odds",
+                          dict(BASE_PARAMS, markets="alternate_spreads"))
+        main = float(L["fav_point"])
+        ladder = sorted({float(o["point"]): o["price"] for o in market(fanduel(data), "alternate_spreads")
+                         if o["name"] == L["fav"] and o.get("point") is not None
+                         and main <= float(o["point"]) <= -0.5}.items(), reverse=True)
+        if not ladder:
+            print(f"  No {L['fav']} alt spreads between -0.5 and {fmt_point(main, signed=True)}.")
+            continue
+        print(f"  {L['fav']} alt spreads (-0.5 to main line):")
+        for pt, px in ladder:
+            mark = "  <- main" if pt == main else ""
+            print(f"    {fmt_point(pt, signed=True):>6}  {fmt_price(px):>6}{mark}")
+            alt_rows.append({"game": f"{g['away_team']} @ {g['home_team']}", "market": f"alt_spread ({L['fav']})",
+                             "line": fmt_point(pt, signed=True), "home_or_over_price": fmt_price(px),
+                             "away_or_under_price": ""})
+    missing = [f"{g['away_team']} @ {g['home_team']}" for g in slot if not fanduel(g)]
+    if alt_rows:
+        write_csv(os.path.join(OUT_DIR, f"{sport}_today_alts_{stamp()}.csv"), ALT_COLS, alt_rows)
+
+    if args.props:
+        ev = find_event(sk, args.props, today_only=True)
+        g = next((x for x in games if x["id"] == ev["id"]), ev)
+        L = _main_lines(g)
+        print(f"\n=== {ev['away_team']} @ {ev['home_team']} ({_hhmm(ev['commence_time'])} CT): lines + props ===")
+        if L["has_fd"]:
+            print(f"  ML: {ev['away_team']} {fmt_price(L['away_ml'])} | {ev['home_team']} {fmt_price(L['home_ml'])}")
+            if L["fav"]:
+                print(f"  Spread: {L['fav']} {fmt_point(L['fav_point'], signed=True)} ({fmt_price(L['fav_price'])}) | "
+                      f"{L['dog']} {fmt_point(L['dog_point'], signed=True)} ({fmt_price(L['dog_price'])})")
+            print(f"  Total: {fmt_point(L['total'])}  O {fmt_price(L['over'])} / U {fmt_price(L['under'])}")
+        book = event_odds(sk, ev, TODAY_PROP_MARKETS)
+        game = f"{ev['away_team']} @ {ev['home_team']}"
+        grouped = {}
+        for m in (book or {}).get("markets", []):
+            for o in m.get("outcomes", []):
+                player = o.get("description") or o.get("name")
+                row = grouped.setdefault((m["key"], player, o.get("point")),
+                                         {"game": game, "player": player, "market": m["key"],
+                                          "line": fmt_point(o.get("point"))})
+                side = (o.get("name") or "").lower()
+                row["under_price" if side in ("under", "no") else "over_price"] = fmt_price(o["price"])
+        for mk in TODAY_PROP_MARKETS:
+            rows = sorted([r for r in grouped.values() if r["market"] == mk],
+                          key=lambda r: (-float(r["line"] or 0), r["player"]) if mk != "player_anytime_td"
+                          else (int(str(r.get("over_price", "0")).replace("+", "") or 0), r["player"]))
+            if not rows:
+                print(f"\n{mk}: not posted")
+                continue
+            print(f"\n{mk}")
+            print_table(["player", "line", "over_price", "under_price"], rows,
+                        ["player", "line", "over/yes", "under/no"])
+        if grouped:
+            write_csv(os.path.join(OUT_DIR, f"{sport}_today_props_{safe(ev['away_team'])}_"
+                                            f"{safe(ev['home_team'])}_{stamp()}.csv"), PROP_COLS,
+                      list(grouped.values()))
+    if missing:
+        print("\nFanDuel has NO odds for: " + "; ".join(missing))
+
+
 def cmd_budget(args):
     _, headers = api_get("/v4/sports", {}, use_cache=False)
     print(f"Requests used: {headers.get('x-requests-used', '?')}  |  "
@@ -529,6 +651,13 @@ def main(argv=None):
     a.add_argument("query", help="team name substring")
     a.add_argument("--today", action="store_true", help="only consider games starting today (Chicago)")
     a.set_defaults(func=cmd_alts)
+
+    t = sub.add_parser("today", help="game-day pull: slot alt spreads + one game's props")
+    t.add_argument("sport")
+    t.add_argument("--slot", default="12:00", help="kickoff time (CT, HH:MM) whose games get alt spreads")
+    t.add_argument("--first", help="comma-separated full team names to print first")
+    t.add_argument("--props", help="full team name of the game to pull props for (today only)")
+    t.set_defaults(func=cmd_today)
 
     g = sub.add_parser("budget", help="show requests used/remaining (free call)")
     g.set_defaults(func=cmd_budget)
