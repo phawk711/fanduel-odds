@@ -103,6 +103,8 @@ ALIASES = {
     "kansas city": "umkc", "california baptist": "cal baptist", "lsu new orleans": "new orleans",
     "long island university": "liu", "long island": "liu", "nicholls": "nicholls st.", "seattle u": "seattle",
     "ualbany": "albany", "ut martin": "tennessee martin",
+    "central connecticut st": "central connecticut", "central connecticut state": "central connecticut",
+    "arkansas little rock": "little rock",
     "miami oh": "miami oh", "miami (oh)": "miami oh", "miami ohio": "miami oh",
     "saint marys": "saint mary's", "st marys": "saint mary's",
     "st johns": "st. john's", "saint johns": "st. john's",

@@ -8,6 +8,7 @@ Commands:
   python3 fd_odds.py props <sport> "<team>" [--today] [--player "<name substring>"]
   python3 fd_odds.py alts  <sport> "<team>" [--today]
   python3 fd_odds.py budget
+  python3 fd_odds.py today                 tonight's NBA + NHL, NCAAB moneylines, star points lines
   python3 fd_odds.py today <sport> [--slot HH:MM] [--first "Team A,Team B"] [--props "<team>"]
 """
 
@@ -21,7 +22,15 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-import requests
+try:
+    import requests
+except ModuleNotFoundError:
+    # Plain `python3 fd_odds.py` on the Mac: requests lives in this folder's .venv, so re-run there.
+    _venv = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".venv")
+    _venv_py = os.path.join(_venv, "bin", "python")
+    if __name__ != "__main__" or not os.path.exists(_venv_py) or os.path.realpath(sys.prefix) == os.path.realpath(_venv):
+        raise
+    os.execv(_venv_py, [_venv_py, os.path.abspath(__file__)] + sys.argv[1:])
 
 API_BASE = "https://api.the-odds-api.com"
 BASE_PARAMS = {"regions": "us", "bookmakers": "fanduel", "oddsFormat": "american"}
@@ -529,8 +538,142 @@ def _main_lines(game):
     }
 
 
+# Players whose alternate points lines `today` pulls, with their team (no game today = no request).
+TODAY_STARS = {"Cooper Flagg": "Dallas Mavericks", "Shai Gilgeous-Alexander": "Oklahoma City Thunder"}
+SLATE_COLS = ["sport", "game", "start_ct", "live", "team", "ml", "spread", "spread_price", "total", "total_price"]
+
+
+def _is_illinois(team, _m=[]):
+    """True for the Illinois schools in cbb_check.ILLINOIS (same strict name matching, no network)."""
+    import cbb_check as cbb
+    if not _m:
+        _m.append(cbb.Matcher({}))
+    return any(_m[0].aliases.get(c, c) in cbb.ILLINOIS_KEYS for c, _ in _m[0].candidates(team))
+
+
+def _slate(sport, markets, days=1):
+    """Games starting from today through `days` Chicago dates, soonest first."""
+    start = now_ct().replace(hour=0, minute=0, second=0, microsecond=0)
+    last = start.date() + timedelta(days=days - 1)
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    games, _ = api_get(f"/v4/sports/{sport_key(sport)}/odds", dict(
+        BASE_PARAMS, markets=markets, commenceTimeFrom=start.astimezone(timezone.utc).strftime(fmt),
+        commenceTimeTo=(start + timedelta(days=days)).astimezone(timezone.utc).strftime(fmt)))
+    return sorted((g for g in games if start.date() <= to_chicago(parse_utc(g["commence_time"])).date() <= last),
+                  key=lambda g: g["commence_time"])
+
+
+def _slate_rows(sport, games):
+    """Two rows per game, away then home. The Over goes on the away row, the Under on the home row."""
+    rows, missing = [], []
+    for g in games:
+        away, home = g["away_team"], g["home_team"]
+        book = fanduel(g)
+        if not book:
+            missing.append(f"{away} @ {home}")
+            continue
+        ml = {o["name"]: o for o in market(book, "h2h")}
+        sp = {o["name"]: o for o in market(book, "spreads")}
+        tot = {o["name"]: o for o in market(book, "totals")}
+        for team, side in ((away, "Over"), (home, "Under")):
+            t = tot.get(side, {})
+            rows.append({"sport": sport.upper(), "game": f"{away} @ {home}",
+                         "start_ct": to_chicago(parse_utc(g["commence_time"])).strftime("%a %m/%d %H:%M"),
+                         "live": "LIVE" if parse_utc(g["commence_time"]) <= datetime.now(timezone.utc) else "",
+                         "team": team, "ml": fmt_price(ml.get(team, {}).get("price")),
+                         "spread": fmt_point(sp.get(team, {}).get("point"), signed=True),
+                         "spread_price": fmt_price(sp.get(team, {}).get("price")),
+                         "total": f"{side[0]} {fmt_point(t['point'])}" if t else "",
+                         "total_price": fmt_price(t.get("price"))})
+    return rows, missing
+
+
+def _star_lines(nba_games):
+    """Alternate points lines for TODAY_STARS: one request per game with a star in it."""
+    rows = []
+    for g in nba_games:
+        stars = [p for p, team in TODAY_STARS.items() if team in (g["away_team"], g["home_team"])]
+        if not stars:
+            continue
+        book = event_odds(sport_key("nba"), g, ["player_points_alternate"])
+        for star in stars:
+            hits = [{"game": f"{g['away_team']} @ {g['home_team']}", "player": star,
+                     "market": "player_points_alternate", "line": fmt_point(o.get("point")),
+                     "side": o.get("name"), "price": fmt_price(o["price"])}
+                    for o in market(book, "player_points_alternate")
+                    if safe(o.get("description")).lower() == safe(star).lower()]
+            if not hits:
+                print(f"No FanDuel alternate points lines posted for {star}.")
+            rows += sorted(hits, key=lambda r: (float(r["line"] or 0), r["side"] or ""))
+    playing = {t for g in nba_games for t in (g["away_team"], g["home_team"])}
+    for star, team in TODAY_STARS.items():
+        if team not in playing:
+            print(f"{star}: {team} have no game listed today.")
+    return rows
+
+
+def cmd_today_slate():
+    """NBA and NHL today, NCAAB moneylines today + tomorrow (no Illinois schools), star points lines.
+    Costs 3 (NBA) + 2 (NHL) + 1 (NCAAB) + 1 per NBA game with a TODAY_STARS player."""
+    cols, heads = ["game", "start_ct", "live", "team", "ml"], ["game", "start CT", "live", "team", "ML"]
+    spread = (["spread", "spread_price"], ["spread", "px"])
+    total = (["total", "total_price"], ["total", "px"])
+    all_rows, failed = [], False
+    for sport, title, markets, days, extra in (
+            ("nba", "NBA today: moneyline, spread, total", "h2h,spreads,totals", 1, [spread, total]),
+            ("nhl", "NHL today: moneyline, puck line", "h2h,spreads", 1, [spread]),
+            ("ncaab", "NCAAB today + tomorrow: moneyline (Illinois schools excluded)", "h2h", 2, [])):
+        print(f"\n=== {title} ===")
+        try:
+            games = _slate(sport, markets, days)
+            if sport == "ncaab":
+                kept = [g for g in games if not (_is_illinois(g["away_team"]) or _is_illinois(g["home_team"]))]
+                print(f"{len(games) - len(kept)} game(s) with an Illinois school excluded.")
+                games = kept
+            rows, missing = _slate_rows(sport, games)
+            if rows:
+                shown = [r if i % 2 == 0 else dict(r, game="", start_ct="", live="") for i, r in enumerate(rows)]
+                print_table(cols + [c for e in extra for c in e[0]], shown, heads + [h for e in extra for h in e[1]])
+            else:
+                print("No games with FanDuel odds.")
+            if missing:
+                print(f"FanDuel has NO odds for {len(missing)}: " + "; ".join(missing))
+            all_rows += rows
+            if sport == "nba":
+                print("\n=== NBA alternate points lines ===")
+                stars = _star_lines(games)
+                if stars:
+                    # one row per line, one column per player; FanDuel can post a line twice at two prices
+                    grid = {}
+                    for r in stars:
+                        px = grid.setdefault((float(r["line"] or 0), r["side"]), {}).setdefault(r["player"], [])
+                        if r["price"] not in px:
+                            px.append(r["price"])
+                    players = [p for p in TODAY_STARS if any(p in v for v in grid.values())]
+                    print_table(["line"] + players,
+                                [dict({p: " / ".join(v.get(p, [])) for p in players}, line=f"{side} {pt:g}")
+                                 for (pt, side), v in sorted(grid.items(), key=lambda kv: kv[0][0])])
+                    write_csv(os.path.join(OUT_DIR, f"today_points_{stamp()}.csv"),
+                              ["game", "player", "market", "line", "side", "price"], stars)
+        except OddsError as e:
+            failed = True
+            print(f"Error: {e}")
+    if all_rows:
+        write_csv(os.path.join(OUT_DIR, f"today_{stamp()}.csv"), SLATE_COLS, all_rows)
+    print()
+    cmd_budget(None)
+    if failed:
+        raise OddsError("part of the slate failed; see above.")
+
+
 def cmd_today(args):
-    """Game-day pull: one board call, favorite alt spreads for one kickoff slot, props for one game."""
+    """No sport: the nightly slate (cmd_today_slate). With a sport, a game-day pull: one board call,
+    favorite alt spreads for one kickoff slot, props for one game."""
+    if not args.sport:
+        if args.first or args.props or args.slot:
+            raise OddsError("--slot, --first and --props need a sport, e.g. 'today nfl --slot 12:00'.")
+        return cmd_today_slate()
+    args.slot = args.slot or "12:00"
     sport = args.sport.lower()
     sk = sport_key(sport)
     games, _ = api_get(f"/v4/sports/{sk}/odds", dict(BASE_PARAMS, markets="h2h,spreads,totals"))
@@ -652,9 +795,9 @@ def main(argv=None):
     a.add_argument("--today", action="store_true", help="only consider games starting today (Chicago)")
     a.set_defaults(func=cmd_alts)
 
-    t = sub.add_parser("today", help="game-day pull: slot alt spreads + one game's props")
-    t.add_argument("sport")
-    t.add_argument("--slot", default="12:00", help="kickoff time (CT, HH:MM) whose games get alt spreads")
+    t = sub.add_parser("today", help="no sport: tonight's NBA/NHL/NCAAB slate; with a sport: slot alt spreads + one game's props")
+    t.add_argument("sport", nargs="?", help="omit for the nightly slate")
+    t.add_argument("--slot", help="kickoff time (CT, HH:MM) whose games get alt spreads (default 12:00)")
     t.add_argument("--first", help="comma-separated full team names to print first")
     t.add_argument("--props", help="full team name of the game to pull props for (today only)")
     t.set_defaults(func=cmd_today)

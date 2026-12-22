@@ -18,6 +18,8 @@ Your job is to run `fd_odds.py`, show him the results and send him the CSV.
    - Add `--today` to props/alts when he means tonight's game. Team matching prefers whole names
      ("Kentucky" = Kentucky Wildcats, not Eastern Kentucky). If the tool says a name is ambiguous it has
      spent no requests: re-run with the fuller name (e.g. "Los Angeles Lakers") and say which you picked.
+   - "tonight's odds", "today" with no sport → `python3 fd_odds.py today` (NBA + NHL today, NCAAB moneylines
+     today + tomorrow without Illinois schools, alternate points for the players in `TODAY_STARS`; about 8 requests)
    - "how many requests left", "budget" → `python3 fd_odds.py budget`
    - Sports: nfl, nba, nhl, ncaaf, ncaab, wncaab (women's college basketball), mlb, epl. Props only for nfl, ncaaf, nba, ncaab, nhl.
 2. Run it. Then reply in this order:
