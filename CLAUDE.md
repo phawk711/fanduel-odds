@@ -19,13 +19,18 @@ Your job is to run `fd_odds.py`, show him the results and send him the CSV.
      ("Kentucky" = Kentucky Wildcats, not Eastern Kentucky). If the tool says a name is ambiguous it has
      spent no requests: re-run with the fuller name (e.g. "Los Angeles Lakers") and say which you picked.
    - "tonight's odds", "today" with no sport → `python3 fd_odds.py today` (NBA + NHL today, NCAAB moneylines
-     today + tomorrow without Illinois schools, alternate points for the players in `TODAY_STARS`; about 8 requests)
+     today + tomorrow without Illinois schools, alternate points for the players in `TODAY_STARS`,
+     with fair % and FanDuel edge columns; about 8 requests)
+   - "fair odds", "edge", "is this a good price" → `python3 fd_odds.py fair <sport> [--date today|tomorrow]`:
+     every FanDuel ML/spread/total against Pinnacle (or a 3+ book median) with the vig removed; 3 requests.
    - "token", "profit boost", "boost parlay" → `python3 fd_odds.py token <sport> --boost 30 --stake 10 --legs 3
      [--min 250] [--max 400] [--date today|tomorrow]` (nba, nhl, ncaab, ncaaw, nfl, ncaaf). Paper math only: it
-     ranks parlays of -130 to -250 favorites by EV after a $0.50 fee, at no-vig odds, and places nothing. Report it
-     as math, not as a pick. Base price range defaults to +250 to +400, or +450 to +700 with `--legs 4`.
-     Uses a cached pull under 60 minutes old, else 1 request. For ncaab it shows the model's probability next to
-     each leg (information only) if `data/torvik/` is there (Mac only); it never downloads, so this command is
+     ranks parlays of -130 to -250 favorites by EV after fees, using multi-book fair odds as the hit probability, and
+     places nothing. Report it as math, not as a pick. Base price range defaults to +250 to +400, or +450 to +700
+     with `--legs 4`. Fee: $0.50 on parlays under $10, free from $10. Legs with no reference price, or where the two
+     devig methods disagree, are left out. 1 request unless a multi-book pull under 60 minutes old covers it.
+     For ncaab it shows the model's probability next to each leg (information only) if `data/torvik/` is there
+     (Mac only); it never downloads, so this command is
      fine in a cloud session.
    - "how many requests left", "budget" → `python3 fd_odds.py budget`
    - Sports: nfl, nba, nhl, ncaaf, ncaab, wncaab (women's college basketball), mlb, epl. Props only for nfl, ncaaf, nba, ncaab, nhl.

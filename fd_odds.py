@@ -10,6 +10,7 @@ Commands:
   python3 fd_odds.py budget
   python3 fd_odds.py today                 tonight's NBA + NHL, NCAAB moneylines, star points lines
   python3 fd_odds.py today <sport> [--slot HH:MM] [--first "Team A,Team B"] [--props "<team>"]
+  python3 fd_odds.py fair <sport> [--date today|tomorrow]    FanDuel prices vs multi-book fair odds
   python3 fd_odds.py token <sport> --boost 30 --stake 10 --legs 3 [--min 250] [--max 400] [--date today|tomorrow]
 """
 
@@ -17,8 +18,10 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import re
+import statistics
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -157,7 +160,7 @@ def _print_budget(headers, cached=False, cached_age=None):
 def api_get(path, params=None, use_cache=True):
     params = dict(params or {})
     key = _cache_key(path, params)
-    if use_cache:
+    if use_cache and use_cache != "write":      # "write": always call the API, but still save the result
         hit = _find_cache(key)
         if hit:
             with open(hit, encoding="utf-8") as f:
@@ -511,6 +514,198 @@ def cmd_alts(args):
     write_csv(path, ALT_COLS, out)
 
 
+# --------------------------------------------------------------------------- fair odds (multi-book reference)
+# PAPER ONLY. Up to 10 bookmakers in one call cost the same as one region: 1 request per market.
+FAIR_BOOKS = ["fanduel", "pinnacle", "draftkings", "betmgm", "williamhill_us", "espnbet", "betrivers", "fanatics"]
+FAIR_CACHE_SEC = 60 * 60
+PINNACLE_FRESH_MIN = 30           # use Pinnacle if it updated within this many minutes of the pull
+FAIR_MIN_BOOKS = 3                # otherwise the median of at least this many other books
+FAIR_SPORTS = {"nba": "nba", "nhl": "nhl", "ncaab": "ncaab", "ncaaw": "wncaab", "nfl": "nfl", "ncaaf": "ncaaf"}
+
+
+def _decimal(american):
+    return 1 + (american / 100 if american > 0 else 100 / -american)
+
+
+def _american(decimal):
+    return (decimal - 1) * 100 if decimal >= 2 else -100 / (decimal - 1)
+
+
+def devig_proportional(implied):
+    total = sum(implied)
+    return [q / total for q in implied]
+
+
+def devig_power(implied):
+    """Raise every implied probability to the one power k that makes them sum to 1."""
+    lo, hi = 0.01, 100.0
+    for _ in range(100):
+        k = (lo + hi) / 2
+        lo, hi = (k, hi) if sum(q ** k for q in implied) > 1 else (lo, k)
+    return devig_proportional([q ** ((lo + hi) / 2) for q in implied])
+
+
+def _day_start(date="today"):
+    start = now_ct().replace(hour=0, minute=0, second=0, microsecond=0)
+    return start + timedelta(days=1) if date == "tomorrow" else start
+
+
+def multibook_pull(sport, day_start, markets, days=1):
+    """Games on `days` Chicago dates from day_start with every FAIR_BOOKS price for `markets`.
+    Reuses the newest pull in odds/cache under 60 minutes old that covers the dates, markets and books;
+    otherwise 1 request per market. Returns (games, pull time in UTC)."""
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    lo = day_start.astimezone(timezone.utc).strftime(fmt)
+    hi = (day_start + timedelta(days=days)).astimezone(timezone.utc).strftime(fmt)
+    path = f"/v4/sports/{sport_key(sport)}/odds"
+    prefix, best = re.sub(r"[^A-Za-z0-9]+", "_", path.strip("/")) + "_", None
+    for name in os.listdir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else []:
+        full = os.path.join(CACHE_DIR, name)
+        if not (name.startswith(prefix) and name.endswith(".json")):
+            continue
+        mtime = os.path.getmtime(full)
+        if time.time() - mtime >= FAIR_CACHE_SEC or (best and mtime <= best[0]):
+            continue
+        try:
+            with open(full, encoding="utf-8") as f:
+                blob = json.load(f)
+            q = blob["params"]
+            if (blob["path"] == path and set(markets) <= set(q["markets"].split(","))
+                    and set(FAIR_BOOKS) <= set(q["bookmakers"].split(","))
+                    and q.get("commenceTimeFrom", lo) <= lo and q.get("commenceTimeTo", hi) >= hi):
+                best = (mtime, blob["data"], blob.get("headers", {}))
+        except (ValueError, KeyError, OSError):
+            continue
+    if best:
+        pulled, games = best[0], best[1]
+        _print_budget(best[2], cached=True, cached_age=time.time() - pulled)
+    else:
+        games, _ = api_get(path, {"bookmakers": ",".join(FAIR_BOOKS), "oddsFormat": "american",
+                                  "markets": ",".join(markets), "commenceTimeFrom": lo, "commenceTimeTo": hi},
+                           use_cache="write")
+        pulled = time.time()
+    last = (day_start + timedelta(days=days - 1)).date()
+    games = sorted((g for g in games if day_start.date() <= to_chicago(parse_utc(g["commence_time"])).date() <= last),
+                   key=lambda g: g["commence_time"])
+    seen = {b["key"] for g in games for b in g.get("bookmakers") or []}
+    if games:
+        absent = [b for b in FAIR_BOOKS if b not in seen]
+        print("Books with prices: " + (", ".join(b for b in FAIR_BOOKS if b in seen) or "none")
+              + (f". Nothing from: {', '.join(absent)}." if absent else "."))
+    return games, datetime.fromtimestamp(pulled, timezone.utc)
+
+
+def _two_way(game, book, key):
+    """One book's two-way market as {side: outcome}, or None unless both sides are posted on one line."""
+    names = ("Over", "Under") if key == "totals" else (game["away_team"], game["home_team"])
+    out = {o["name"]: o for o in market(book, key)}
+    if set(out) != set(names):
+        return None
+    pts = [out[n].get("point") for n in names]
+    if key != "h2h" and (None in pts or float(pts[0]) != float(pts[1]) * (1 if key == "totals" else -1)):
+        return None
+    return {n: out[n] for n in names}
+
+
+def fair_lines(game, pulled):
+    """Every FanDuel h2h / spreads / totals price in one game against the reference books.
+    Returns {(market, side): {price, point, novig, fair, fair_prop, edge, edge_prop, flag, ref, books}}.
+    fair is the power devig, fair_prop the proportional one, novig is FanDuel's own (proportional).
+    Reference: Pinnacle if fresh, else the median of 3+ other books. For spreads and totals only books
+    on FanDuel's exact line count. flag is "", "DISAGREE", "no reference" or "started" (no fair odds:
+    in-game prices from different moments aren't comparable)."""
+    out = {}
+    started = parse_utc(game["commence_time"]) <= datetime.now(timezone.utc)
+    for key in ("h2h", "spreads", "totals"):
+        fd_side = _two_way(game, fanduel(game), key)
+        if not fd_side:
+            continue
+        sides = list(fd_side)
+        books = {}
+        for b in game.get("bookmakers") or []:
+            line = _two_way(game, b, key)
+            if b["key"] == "fanduel" or not line:
+                continue
+            if key != "h2h" and float(line[sides[0]]["point"]) != float(fd_side[sides[0]]["point"]):
+                continue
+            implied = [1 / _decimal(float(line[s]["price"])) for s in sides]
+            updated = next((m.get("last_update") for m in b["markets"] if m["key"] == key), None) or b.get("last_update")
+            books[b["key"]] = {"power": devig_power(implied), "prop": devig_proportional(implied), "updated": updated}
+        ref, use = None, []
+        pin = books.get("pinnacle")
+        if pin and pin["updated"]:
+            age = abs((pulled - parse_utc(pin["updated"])).total_seconds()) / 60
+            if age <= PINNACLE_FRESH_MIN:
+                ref, use = f"pinnacle ({age:.0f}m)", [pin]
+        if not ref:
+            use = [v for k, v in books.items() if k != "pinnacle"]
+            ref = f"median of {len(use)}" if len(use) >= FAIR_MIN_BOOKS else None
+        nv = devig_proportional([1 / _decimal(float(fd_side[s]["price"])) for s in sides])
+        for i, s in enumerate(sides):
+            dec = _decimal(float(fd_side[s]["price"]))
+            r = {"price": fd_side[s]["price"], "point": fd_side[s].get("point"), "novig": nv[i], "fair": None,
+                 "fair_prop": None, "edge": None, "edge_prop": None, "ref": ref or "", "books": books,
+                 "flag": "started" if started else "" if ref else "no reference"}
+            if ref and not started:
+                r["fair"] = statistics.median(b["power"][i] for b in use)
+                r["fair_prop"] = statistics.median(b["prop"][i] for b in use)
+                r["edge"], r["edge_prop"] = r["fair"] * dec - 1, r["fair_prop"] * dec - 1
+                if r["edge"] * r["edge_prop"] < 0:
+                    r["flag"] = "DISAGREE"
+            out[(key, s)] = r
+    return out
+
+
+def _pct(x, signed=False):
+    return "" if x is None else f"{x * 100:{'+' if signed else ''}.1f}%"
+
+
+def _edge_cell(r):
+    """Edge for a crowded table: '!' after it means the two devig methods disagree on its sign."""
+    return "" if not r else _pct(r["edge"], True) + ("!" if r["flag"] == "DISAGREE" else "")
+
+
+def _fair_cell(r):
+    return "" if not r else {"no reference": "no ref", "started": "-"}.get(r["flag"], _pct(r["fair"]))
+
+
+FAIR_COLS = ["game", "start_ct", "market", "side", "line", "price", "fair_power", "fair_proportional",
+             "fanduel_novig", "edge", "edge_proportional", "flag", "reference"]
+
+
+def cmd_fair(args):
+    """Every FanDuel moneyline, spread and total for one date against multi-book fair odds. 3 requests."""
+    name = args.sport.lower()
+    if name not in FAIR_SPORTS:
+        raise OddsError(f"fair doesn't support '{args.sport}'. Use one of: {', '.join(FAIR_SPORTS)}")
+    day = _day_start(args.date)
+    games, pulled = multibook_pull(FAIR_SPORTS[name], day, ["h2h", "spreads", "totals"])
+    rows, started = [], 0
+    for g in games:
+        if name.startswith("ncaa") and (_is_illinois(g["away_team"]) or _is_illinois(g["home_team"])):
+            continue
+        if parse_utc(g["commence_time"]) <= datetime.now(timezone.utc):
+            started += 1
+            continue
+        for (key, side), r in fair_lines(g, pulled).items():
+            rows.append({"game": f"{g['away_team']} @ {g['home_team']}", "start_ct": _hhmm(g["commence_time"]),
+                         "market": {"h2h": "ML", "spreads": "spread", "totals": "total"}[key], "side": side,
+                         "line": fmt_point(r["point"], signed=key == "spreads"), "price": fmt_price(r["price"]),
+                         "fair_power": _pct(r["fair"]), "fair_proportional": _pct(r["fair_prop"]),
+                         "fanduel_novig": _pct(r["novig"]), "edge": _pct(r["edge"], True),
+                         "edge_proportional": _pct(r["edge_prop"], True), "flag": r["flag"], "reference": r["ref"]})
+    print(f"\n=== {name.upper()} fair odds, {day:%a %m/%d} (PAPER ONLY) ===")
+    if started:
+        print(f"{started} game(s) already started, not shown.")
+    if not rows:
+        print("No games with FanDuel odds that haven't started.")
+        return
+    shown = [dict(r, game="", start_ct="") if i and rows[i - 1]["game"] == r["game"] else r for i, r in enumerate(rows)]
+    print_table(FAIR_COLS, shown, ["game", "CT", "mkt", "side", "line", "FD px", "fair pow", "fair prop", "FD no-vig",
+                                   "edge", "edge prop", "flag", "reference"])
+    write_csv(os.path.join(OUT_DIR, f"fair_{name}_{stamp()}.csv"), FAIR_COLS, rows)
+
+
 # --------------------------------------------------------------------------- today (game-day pull)
 TODAY_PROP_MARKETS = ["player_anytime_td", "player_pass_yds", "player_pass_tds", "player_rush_yds",
                       "player_reception_yds", "player_receptions"]
@@ -541,7 +736,9 @@ def _main_lines(game):
 
 # Players whose alternate points lines `today` pulls, with their team (no game today = no request).
 TODAY_STARS = {"Cooper Flagg": "Dallas Mavericks", "Shai Gilgeous-Alexander": "Oklahoma City Thunder"}
-SLATE_COLS = ["sport", "game", "start_ct", "live", "team", "ml", "spread", "spread_price", "total", "total_price"]
+SLATE_COLS = ["sport", "game", "start_ct", "live", "team", "ml", "ml_fair", "ml_edge", "ml_ref",
+              "spread", "spread_price", "spread_fair", "spread_edge", "spread_ref",
+              "total", "total_price", "total_fair", "total_edge", "total_ref"]
 
 
 def _is_illinois(team, _m=[]):
@@ -552,19 +749,7 @@ def _is_illinois(team, _m=[]):
     return any(_m[0].aliases.get(c, c) in cbb.ILLINOIS_KEYS for c, _ in _m[0].candidates(team))
 
 
-def _slate(sport, markets, days=1):
-    """Games starting from today through `days` Chicago dates, soonest first."""
-    start = now_ct().replace(hour=0, minute=0, second=0, microsecond=0)
-    last = start.date() + timedelta(days=days - 1)
-    fmt = "%Y-%m-%dT%H:%M:%SZ"
-    games, _ = api_get(f"/v4/sports/{sport_key(sport)}/odds", dict(
-        BASE_PARAMS, markets=markets, commenceTimeFrom=start.astimezone(timezone.utc).strftime(fmt),
-        commenceTimeTo=(start + timedelta(days=days)).astimezone(timezone.utc).strftime(fmt)))
-    return sorted((g for g in games if start.date() <= to_chicago(parse_utc(g["commence_time"])).date() <= last),
-                  key=lambda g: g["commence_time"])
-
-
-def _slate_rows(sport, games):
+def _slate_rows(sport, games, pulled):
     """Two rows per game, away then home. The Over goes on the away row, the Under on the home row."""
     rows, missing = [], []
     for g in games:
@@ -573,19 +758,23 @@ def _slate_rows(sport, games):
         if not book:
             missing.append(f"{away} @ {home}")
             continue
-        ml = {o["name"]: o for o in market(book, "h2h")}
-        sp = {o["name"]: o for o in market(book, "spreads")}
-        tot = {o["name"]: o for o in market(book, "totals")}
+        fair = fair_lines(g, pulled)
         for team, side in ((away, "Over"), (home, "Under")):
-            t = tot.get(side, {})
-            rows.append({"sport": sport.upper(), "game": f"{away} @ {home}",
-                         "start_ct": to_chicago(parse_utc(g["commence_time"])).strftime("%a %m/%d %H:%M"),
-                         "live": "LIVE" if parse_utc(g["commence_time"]) <= datetime.now(timezone.utc) else "",
-                         "team": team, "ml": fmt_price(ml.get(team, {}).get("price")),
-                         "spread": fmt_point(sp.get(team, {}).get("point"), signed=True),
-                         "spread_price": fmt_price(sp.get(team, {}).get("price")),
-                         "total": f"{side[0]} {fmt_point(t['point'])}" if t else "",
-                         "total_price": fmt_price(t.get("price"))})
+            row = {"sport": sport.upper(), "game": f"{away} @ {home}",
+                   "start_ct": to_chicago(parse_utc(g["commence_time"])).strftime("%a %m/%d %H:%M"),
+                   "live": "LIVE" if parse_utc(g["commence_time"]) <= datetime.now(timezone.utc) else "",
+                   "team": team}
+            for key, name, tag in (("h2h", team, "ml"), ("spreads", team, "spread"), ("totals", side, "total")):
+                o = next((o for o in market(book, key) if o["name"] == name), {})
+                r = fair.get((key, name))
+                row["ml" if tag == "ml" else tag + "_price"] = fmt_price(o.get("price"))
+                if tag == "spread":
+                    row["spread"] = fmt_point(o.get("point"), signed=True)
+                elif tag == "total":
+                    row["total"] = f"{side[0]} {fmt_point(o['point'])}" if o else ""
+                row[tag + "_fair"], row[tag + "_edge"] = _fair_cell(r), _edge_cell(r)
+                row[tag + "_ref"] = r["ref"] if r else ""
+            rows.append(row)
     return rows, missing
 
 
@@ -616,9 +805,10 @@ def _star_lines(nba_games):
 def cmd_today_slate():
     """NBA and NHL today, NCAAB moneylines today + tomorrow (no Illinois schools), star points lines.
     Costs 3 (NBA) + 2 (NHL) + 1 (NCAAB) + 1 per NBA game with a TODAY_STARS player."""
-    cols, heads = ["game", "start_ct", "live", "team", "ml"], ["game", "start CT", "live", "team", "ML"]
-    spread = (["spread", "spread_price"], ["spread", "px"])
-    total = (["total", "total_price"], ["total", "px"])
+    cols = ["game", "start_ct", "live", "team", "ml", "ml_fair", "ml_edge"]
+    heads = ["game", "start CT", "live", "team", "ML", "fair", "edge"]
+    spread = (["spread", "spread_price", "spread_fair", "spread_edge"], ["spread", "px", "fair", "edge"])
+    total = (["total", "total_price", "total_fair", "total_edge"], ["total", "px", "fair", "edge"])
     all_rows, failed = [], False
     for sport, title, markets, days, extra in (
             ("nba", "NBA today: moneyline, spread, total", "h2h,spreads,totals", 1, [spread, total]),
@@ -626,12 +816,12 @@ def cmd_today_slate():
             ("ncaab", "NCAAB today + tomorrow: moneyline (Illinois schools excluded)", "h2h", 2, [])):
         print(f"\n=== {title} ===")
         try:
-            games = _slate(sport, markets, days)
+            games, pulled = multibook_pull(sport, _day_start(), markets.split(","), days)
             if sport == "ncaab":
                 kept = [g for g in games if not (_is_illinois(g["away_team"]) or _is_illinois(g["home_team"]))]
                 print(f"{len(games) - len(kept)} game(s) with an Illinois school excluded.")
                 games = kept
-            rows, missing = _slate_rows(sport, games)
+            rows, missing = _slate_rows(sport, games, pulled)
             if rows:
                 shown = [r if i % 2 == 0 else dict(r, game="", start_ct="", live="") for i, r in enumerate(rows)]
                 print_table(cols + [c for e in extra for c in e[0]], shown, heads + [h for e in extra for h in e[1]])
@@ -660,6 +850,8 @@ def cmd_today_slate():
             failed = True
             print(f"Error: {e}")
     if all_rows:
+        print("\nfair = reference win probability (power devig); edge = fair x FanDuel decimal odds - 1. "
+              "'!' = the two devig methods disagree on the sign. 'no ref' = no Pinnacle or 3 books on that line.")
         write_csv(os.path.join(OUT_DIR, f"today_{stamp()}.csv"), SLATE_COLS, all_rows)
     print()
     cmd_budget(None)
@@ -768,54 +960,16 @@ def cmd_today(args):
 
 # --------------------------------------------------------------------------- token (parlay boost math)
 # PAPER ONLY: arithmetic on published prices. Nothing here places a bet.
-TOKEN_SPORTS = {"nba": "nba", "nhl": "nhl", "ncaab": "ncaab", "ncaaw": "wncaab", "nfl": "nfl", "ncaaf": "ncaaf"}
-TOKEN_CACHE_SEC = 60 * 60
 TOKEN_MAX_HOLD = 0.06
 TOKEN_LEG = (-250, -130)          # candidate leg prices, inclusive
 TOKEN_RANGE = {4: (450, 700)}     # default combined base price by leg count, inclusive...
 TOKEN_RANGE_DEFAULT = (250, 400)  # ...and for any other leg count
-TOKEN_FEE = 0.50
+FEE = 0.50
 
 
-def _decimal(american):
-    return 1 + (american / 100 if american > 0 else 100 / -american)
-
-
-def _american(decimal):
-    return (decimal - 1) * 100 if decimal >= 2 else -100 / (decimal - 1)
-
-
-def _token_games(sport, day_start):
-    """The sport's games for one Chicago date: newest cached moneyline pull under 60 minutes old that
-    covers the whole date, else a fresh 1-request pull. Returns (games, where they came from)."""
-    fmt = "%Y-%m-%dT%H:%M:%SZ"
-    lo = day_start.astimezone(timezone.utc).strftime(fmt)
-    hi = (day_start + timedelta(days=1)).astimezone(timezone.utc).strftime(fmt)
-    path = f"/v4/sports/{sport_key(sport)}/odds"
-    prefix, best = re.sub(r"[^A-Za-z0-9]+", "_", path.strip("/")) + "_", None
-    for name in os.listdir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else []:
-        full = os.path.join(CACHE_DIR, name)
-        if not (name.startswith(prefix) and name.endswith(".json")):
-            continue
-        mtime = os.path.getmtime(full)
-        if time.time() - mtime >= TOKEN_CACHE_SEC or (best and mtime <= best[0]):
-            continue
-        try:
-            with open(full, encoding="utf-8") as f:
-                blob = json.load(f)
-            q = blob["params"]
-            if (blob["path"] == path and "h2h" in q["markets"].split(",")
-                    and all(q.get(k) == v for k, v in BASE_PARAMS.items())
-                    and q.get("commenceTimeFrom", lo) <= lo and q.get("commenceTimeTo", hi) >= hi):
-                best = (mtime, blob["data"])
-        except (ValueError, KeyError, OSError):
-            continue
-    if best:
-        games, src = best[1], f"cached pull, {(time.time() - best[0]) / 60:.0f} min old"
-    else:
-        games, _ = api_get(path, dict(BASE_PARAMS, markets="h2h", commenceTimeFrom=lo, commenceTimeTo=hi))
-        src = "fresh pull"
-    return [g for g in games if to_chicago(parse_utc(g["commence_time"])).date() == day_start.date()], src
+def bet_fee(stake, legs=1):
+    """$0.50 on straights under $50 and parlays under $10; otherwise free."""
+    return FEE if stake < (50 if legs == 1 else 10) else 0.0
 
 
 def _local_model(day):
@@ -846,7 +1000,9 @@ def _local_model(day):
 
 
 def _token_combos(legs, n, boost, stake, lo, hi, top=5):
-    """Best `top` n-leg combos (one leg per game) by EV after the fee, combined decimal price lo to hi."""
+    """Best `top` n-leg combos (one leg per game) by fair-odds EV after the fee, combined decimal price
+    lo to hi. A leg's p is its fair probability and nv its FanDuel no-vig probability."""
+    fee = bet_fee(stake, n)
     legs = sorted(legs, key=lambda x: x["dec"])
     big = max((x["dec"] for x in legs), default=1)
     found, count = [], 0
@@ -858,8 +1014,9 @@ def _token_combos(legs, n, boost, stake, lo, hi, top=5):
             if lo - 1e-9 <= dec <= hi + 1e-9:
                 count += 1
                 win = stake * (1 + (1 + boost / 100) * (dec - 1)) - stake
-                ev = p * win - (1 - p) * stake
-                found.append({"legs": picked, "dec": dec, "p": p, "win": win, "ev": ev, "ev_fee": ev - TOKEN_FEE})
+                nv = math.prod(x["nv"] for x in picked)
+                found.append({"legs": picked, "dec": dec, "p": p, "nv": nv, "win": win,
+                              "ev_fee": p * win - (1 - p) * stake - fee, "ev_nv": nv * win - (1 - nv) * stake - fee})
                 if len(found) > 5000:
                     found = sorted(found, key=lambda c: -c["ev_fee"])[:top]
             return
@@ -877,10 +1034,10 @@ def _token_combos(legs, n, boost, stake, lo, hi, top=5):
 
 
 def cmd_token(args):
-    """Paper math for a parlay profit-boost token: rank combos of short favorites by EV at no-vig odds."""
+    """Paper math for a parlay profit-boost token: rank combos of short favorites by EV at multi-book fair odds."""
     name = args.sport.lower()
-    if name not in TOKEN_SPORTS:
-        raise OddsError(f"token doesn't support '{args.sport}'. Use one of: {', '.join(TOKEN_SPORTS)}")
+    if name not in FAIR_SPORTS:
+        raise OddsError(f"token doesn't support '{args.sport}'. Use one of: {', '.join(FAIR_SPORTS)}")
     if args.boost < 0 or args.stake <= 0 or args.legs < 2:
         raise OddsError("--boost can't be negative, --stake must be above 0 and --legs at least 2.")
     lo, hi = TOKEN_RANGE.get(args.legs, TOKEN_RANGE_DEFAULT)
@@ -889,16 +1046,16 @@ def cmd_token(args):
         raise OddsError(f"Bad price range {fmt_price(lo)} to {fmt_price(hi)}: use American odds (100 or more), "
                         "--min no longer than --max.")
     span = f"{fmt_price(lo)} to {fmt_price(hi)}"
-    day_start = now_ct().replace(hour=0, minute=0, second=0, microsecond=0)
-    if args.date == "tomorrow":
-        day_start += timedelta(days=1)
-    games, src = _token_games(TOKEN_SPORTS[name], day_start)
+    day_start, fee = _day_start(args.date), bet_fee(args.stake, args.legs)
+    games, pulled = multibook_pull(FAIR_SPORTS[name], day_start, ["h2h"])
     print(f"{name.upper()} parlay boost, {day_start:%a %m/%d}: {args.legs} legs, {args.boost:g}% boost, "
-          f"${args.stake:g} stake. PAPER ONLY, no bets are placed.\nPrices: {src}.")
+          f"${args.stake:g} stake. PAPER ONLY, no bets are placed.\n"
+          f"Prices pulled {(datetime.now(timezone.utc) - pulled).total_seconds() / 60:.0f} min ago. "
+          + (f"Fee ${fee:.2f}." if fee else "No fee (parlay of $10 or more)."))
 
     drop = {"already started": 0, "Illinois school": 0, "no two-way moneyline": 0,
             f"hold above {TOKEN_MAX_HOLD:.0%}": 0}
-    legs, kept = [], 0
+    legs, kept, unusable = [], 0, []
     for g in games:
         away, home = g["away_team"], g["home_team"]
         if parse_utc(g["commence_time"]) <= datetime.now(timezone.utc):
@@ -917,10 +1074,16 @@ def cmd_token(args):
             drop[f"hold above {TOKEN_MAX_HOLD:.0%}"] += 1
             continue
         kept += 1
+        fair = fair_lines(g, pulled)
         for t, px in ml.items():
             if TOKEN_LEG[0] <= px <= TOKEN_LEG[1]:
+                r = fair[("h2h", t)]
+                if r["flag"]:
+                    unusable.append(f"{t} {fmt_price(px)} ({r['flag']})")
+                    continue
                 legs.append({"id": g["id"], "game": g, "team": t, "opp": home if t == away else away, "price": px,
-                             "dec": _decimal(px), "p": implied[t] / book, "hold": book - 1})
+                             "dec": _decimal(px), "p": r["fair"], "nv": r["novig"], "edge": r["edge"], "ref": r["ref"],
+                             "hold": book - 1})
     print(f"Games: {len(games)} listed, {kept} usable. Dropped: "
           + (", ".join(f"{n} {why}" for why, n in drop.items() if n) or "none") + ".")
 
@@ -936,6 +1099,8 @@ def cmd_token(args):
                 note += "\n  no model number for: " + ", ".join(unrated)
         print(f"Model: {note}")
 
+    if unusable:
+        print("Legs not used: " + ", ".join(unusable))
     print(f"Candidate legs ({fmt_price(TOKEN_LEG[1])} to {fmt_price(TOKEN_LEG[0])}): {len(legs)}")
     best, count = _token_combos(legs, args.legs, args.boost, args.stake, _decimal(lo), _decimal(hi))
     if not best:
@@ -944,18 +1109,19 @@ def cmd_token(args):
               + (f" ({args.legs} legs in this price range make {fmt_price(_american(short))} to "
                  f"{fmt_price(_american(long))})." if long < _decimal(lo) or short > _decimal(hi) else "."))
     else:
-        print(f"{count} combo(s) priced {span}; top {len(best)} by EV after the ${TOKEN_FEE:.2f} fee:")
+        print(f"{count} combo(s) priced {span}; top {len(best)} by fair-odds EV after fees:")
     for i, c in enumerate(best, 1):
         boosted = 1 + (1 + args.boost / 100) * (c["dec"] - 1)
         print(f"\n#{i}  base {fmt_price(_american(c['dec']))} -> boosted {fmt_price(_american(boosted))} "
-              f"(wins ${c['win']:.2f})  |  hit {c['p']:.1%}  |  EV after fee ${c['ev_fee']:+.2f}  |  "
-              f"EV without fee ${c['ev']:+.2f}")
+              f"(wins ${c['win']:.2f})  |  hit {c['p']:.1%} fair, {c['nv']:.1%} no-vig  |  "
+              f"EV ${c['ev_fee']:+.2f} fair, ${c['ev_nv']:+.2f} no-vig")
         for x in sorted(c["legs"], key=lambda x: x["game"]["commence_time"]):
             print(f"    {ct_str(x['game']['commence_time'])}  {x['team']} {fmt_price(x['price'])} vs {x['opp']}"
-                  f"  (no-vig {x['p']:.1%}, hold {x['hold']:.1%}"
+                  f"  (fair {x['p']:.1%} from {x['ref']}, no-vig {x['nv']:.1%}, edge {x['edge']:+.1%}"
                   + (f", model {x['model']:.1%}" if x.get("model") is not None else "") + ")")
     if best:
-        print("\nEV assumes FanDuel's no-vig odds are the true odds and the legs are independent.")
+        print("\nEVs are after fees. 'fair' trusts the reference books, 'no-vig' trusts FanDuel's own odds; "
+              "both assume the legs are independent.")
     print()
     cmd_budget(None)
 
@@ -997,8 +1163,13 @@ def main(argv=None):
     t.add_argument("--props", help="full team name of the game to pull props for (today only)")
     t.set_defaults(func=cmd_today)
 
+    f = sub.add_parser("fair", help="FanDuel ML/spread/total vs multi-book fair odds (3 requests)")
+    f.add_argument("sport", help=", ".join(FAIR_SPORTS))
+    f.add_argument("--date", choices=["today", "tomorrow"], default="today", help="Chicago date (default today)")
+    f.set_defaults(func=cmd_fair)
+
     k = sub.add_parser("token", help="paper math: best parlays for a profit-boost token (places no bets)")
-    k.add_argument("sport", help=", ".join(TOKEN_SPORTS))
+    k.add_argument("sport", help=", ".join(FAIR_SPORTS))
     k.add_argument("--boost", type=float, required=True, help="profit boost in percent, e.g. 30")
     k.add_argument("--stake", type=float, required=True, help="stake in dollars")
     k.add_argument("--legs", type=int, required=True, help="legs per parlay")
