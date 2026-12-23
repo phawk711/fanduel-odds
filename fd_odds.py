@@ -12,6 +12,7 @@ Commands:
   python3 fd_odds.py today <sport> [--slot HH:MM] [--first "Team A,Team B"] [--props "<team>"]
   python3 fd_odds.py fair <sport> [--date today|tomorrow]    FanDuel prices vs multi-book fair odds
   python3 fd_odds.py token <sport> --boost 30 --stake 10 --legs 3 [--min 250] [--max 400] [--date today|tomorrow]
+  python3 fd_odds.py earlywin [--date today|tomorrow] [--stake 5]    NBA Early Win token math
 """
 
 import argparse
@@ -1126,6 +1127,99 @@ def cmd_token(args):
     cmd_budget(None)
 
 
+# --------------------------------------------------------------------------- earlywin (NBA Early Win token math)
+# PAPER ONLY. An Early Win token pays the moneyline if the team wins, or if it led by 10+ at any point.
+# Rates from tools/research/early_win_replay.py, its 667-game closing sample (2023-24 to 2025-26 regular
+# seasons, home favorites -250 to -150, lead trigger 10). "Rescue" = lost the game but led by 10+.
+# Buckets are the road underdog's closing price; the favorite's rates are for the same games.
+# (low, high, games, underdog won, underdog rescued, favorite rescued)
+EARLYWIN_BUCKETS = [
+    (100, 149, 230, 0.3870, 0.2217, 0.1304),
+    (150, 174, 209, 0.3732, 0.1818, 0.1100),
+    (175, 199, 153, 0.3791, 0.1373, 0.1242),
+    (200, None, 75, 0.3467, 0.1867, 0.1467),
+]
+EARLYWIN_HOME = (-250, -150)      # FanDuel home moneyline, inclusive
+EARLYWIN_LOG = os.path.join(HERE, "data", "earlywin_log.csv")
+EARLYWIN_COLS = ["run_at_ct", "date", "start_ct", "game", "underdog", "underdog_ml", "underdog_fair",
+                 "underdog_rescue", "underdog_est_hit", "underdog_ev", "favorite", "favorite_ml", "favorite_fair",
+                 "favorite_rescue", "favorite_est_hit", "favorite_ev", "stake", "reference", "flag", "top_pick"]
+
+
+def earlywin_side(price, fair, rescue, stake):
+    """(estimated token hit rate, EV after the fee) for one straight Early Win ticket."""
+    hit = min(1.0, fair + rescue)
+    return hit, hit * stake * (_decimal(price) - 1) - (1 - hit) * stake - bet_fee(stake)
+
+
+def cmd_earlywin(args):
+    """Rank NBA road underdogs for an Early Win token, with the home favorite alongside."""
+    if args.stake <= 0:
+        raise OddsError("--stake must be above 0.")
+    day = _day_start(args.date)
+    games, pulled = multibook_pull("nba", day, ["h2h"])
+    fee = bet_fee(args.stake)
+    print(f"NBA Early Win token, {day:%a %m/%d}: ${args.stake:g} stake, "
+          + (f"${fee:.2f} fee" if fee else "no fee") + ". PAPER ONLY, no bets are placed.\n"
+          f"Prices pulled {(datetime.now(timezone.utc) - pulled).total_seconds() / 60:.0f} min ago.")
+    rows, noref, started = [], [], 0
+    for g in games:
+        away, home = g["away_team"], g["home_team"]
+        if parse_utc(g["commence_time"]) <= datetime.now(timezone.utc):
+            started += 1
+            continue
+        fair = fair_lines(g, pulled)
+        dog, fav = fair.get(("h2h", away)), fair.get(("h2h", home))
+        if not dog or not EARLYWIN_HOME[0] <= fav["price"] <= EARLYWIN_HOME[1] or dog["price"] < 100:
+            continue
+        if dog["fair"] is None:
+            noref.append(f"{away} @ {home}")
+            continue
+        b = next(b for b in EARLYWIN_BUCKETS if dog["price"] >= b[0] and (b[1] is None or dog["price"] < b[1] + 1))
+        dhit, dev = earlywin_side(dog["price"], dog["fair"], b[4], args.stake)
+        fhit, fev = earlywin_side(fav["price"], fav["fair"], b[5], args.stake)
+        start = to_chicago(parse_utc(g["commence_time"]))
+        rows.append({"run_at_ct": now_ct().strftime("%Y-%m-%d %H:%M"), "date": start.strftime("%Y-%m-%d"),
+                     "start_ct": start.strftime("%H:%M"), "game": f"{away} @ {home}",
+                     "underdog": away, "underdog_ml": fmt_price(dog["price"]), "underdog_fair": f"{dog['fair']:.4f}",
+                     "underdog_rescue": f"{b[4]:.4f}", "underdog_est_hit": f"{dhit:.4f}", "underdog_ev": f"{dev:.2f}",
+                     "favorite": home, "favorite_ml": fmt_price(fav["price"]), "favorite_fair": f"{fav['fair']:.4f}",
+                     "favorite_rescue": f"{b[5]:.4f}", "favorite_est_hit": f"{fhit:.4f}", "favorite_ev": f"{fev:.2f}",
+                     "stake": f"{args.stake:g}", "reference": dog["ref"], "flag": dog["flag"], "top_pick": "",
+                     "_ev": dev, "_n": b[2]})
+    rows.sort(key=lambda r: -r["_ev"])
+    print(f"Games: {len(games)} listed, {started} already started, {len(rows)} eligible "
+          f"(home favorite {fmt_price(EARLYWIN_HOME[1])} to {fmt_price(EARLYWIN_HOME[0])}).")
+    if noref:
+        print("No reference price, not ranked: " + "; ".join(noref))
+    if not rows:
+        print("Nothing to rank, nothing logged.")
+        return
+    rows[0]["top_pick"] = "yes"
+    table = []
+    for i, r in enumerate(rows, 1):
+        for role, tag in (("underdog", "road dog"), ("favorite", "home fav")):
+            dogrow = role == "underdog"
+            table.append({"rank": f"{i}{' TOP' if i == 1 else ''}" if dogrow else "", "ct": r["start_ct"] if dogrow else "",
+                          "side": tag, "team": r[role], "ml": r[role + "_ml"], "fair": _pct(float(r[role + "_fair"])),
+                          "rescue": _pct(float(r[role + "_rescue"])), "hit": _pct(float(r[role + "_est_hit"])),
+                          "ev": f"${float(r[role + '_ev']):+.2f}", "ref": r["reference"] if dogrow else "",
+                          "n": str(r["_n"]) if dogrow else "", "flag": r["flag"] if dogrow else ""})
+    print()
+    print_table(["rank", "ct", "side", "team", "ml", "fair", "rescue", "hit", "ev", "ref", "n", "flag"], table,
+                ["rank", "CT", "side", "team", "FD ML", "fair", "+ rescue", "= est hit", "EV", "fair from", "sample", "flag"])
+    print("\nRescue = past share of such teams that lost after leading by 10+; sample = games in that price bucket. "
+          "Ranked by underdog EV after the fee.")
+    os.makedirs(os.path.dirname(EARLYWIN_LOG), exist_ok=True)
+    new = not os.path.exists(EARLYWIN_LOG)
+    with open(EARLYWIN_LOG, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=EARLYWIN_COLS, extrasaction="ignore")
+        if new:
+            w.writeheader()
+        w.writerows(rows)
+    print(f"Logged {len(rows)} game(s) -> {os.path.relpath(EARLYWIN_LOG)}")
+
+
 def cmd_budget(args):
     _, headers = api_get("/v4/sports", {}, use_cache=False)
     print(f"Requests used: {headers.get('x-requests-used', '?')}  |  "
@@ -1172,11 +1266,16 @@ def main(argv=None):
     k.add_argument("sport", help=", ".join(FAIR_SPORTS))
     k.add_argument("--boost", type=float, required=True, help="profit boost in percent, e.g. 30")
     k.add_argument("--stake", type=float, required=True, help="stake in dollars")
-    k.add_argument("--legs", type=int, required=True, help="legs per parlay")
+    k.add_argument("--legs", type=int, default=3, help="legs per parlay (default 3)")
     k.add_argument("--min", type=int, help="shortest base price, American (default +250; +450 with 4 legs)")
     k.add_argument("--max", type=int, help="longest base price, American (default +400; +700 with 4 legs)")
     k.add_argument("--date", choices=["today", "tomorrow"], default="today", help="Chicago date (default today)")
     k.set_defaults(func=cmd_token)
+
+    e = sub.add_parser("earlywin", help="paper math: NBA road underdogs for an Early Win token (places no bets)")
+    e.add_argument("--date", choices=["today", "tomorrow"], default="today", help="Chicago date (default today)")
+    e.add_argument("--stake", type=float, default=5, help="stake in dollars (default 5)")
+    e.set_defaults(func=cmd_earlywin)
 
     g = sub.add_parser("budget", help="show requests used/remaining (free call)")
     g.set_defaults(func=cmd_budget)

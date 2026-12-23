@@ -9,3 +9,4 @@ odds/
 .DS_Store
 # daily slate input, regenerated each run
 games.txt
+tools/research/early_win_replay.py
