@@ -10,6 +10,7 @@ Commands:
   python3 fd_odds.py budget
   python3 fd_odds.py today                 tonight's NBA + NHL, NCAAB moneylines, star points lines
   python3 fd_odds.py today <sport> [--slot HH:MM] [--first "Team A,Team B"] [--props "<team>"]
+  python3 fd_odds.py token <sport> --boost 30 --stake 10 --legs 3 [--min 250] [--max 400] [--date today|tomorrow]
 """
 
 import argparse
@@ -765,6 +766,200 @@ def cmd_today(args):
         print("\nFanDuel has NO odds for: " + "; ".join(missing))
 
 
+# --------------------------------------------------------------------------- token (parlay boost math)
+# PAPER ONLY: arithmetic on published prices. Nothing here places a bet.
+TOKEN_SPORTS = {"nba": "nba", "nhl": "nhl", "ncaab": "ncaab", "ncaaw": "wncaab", "nfl": "nfl", "ncaaf": "ncaaf"}
+TOKEN_CACHE_SEC = 60 * 60
+TOKEN_MAX_HOLD = 0.06
+TOKEN_LEG = (-250, -130)          # candidate leg prices, inclusive
+TOKEN_RANGE = {4: (450, 700)}     # default combined base price by leg count, inclusive...
+TOKEN_RANGE_DEFAULT = (250, 400)  # ...and for any other leg count
+TOKEN_FEE = 0.50
+
+
+def _decimal(american):
+    return 1 + (american / 100 if american > 0 else 100 / -american)
+
+
+def _american(decimal):
+    return (decimal - 1) * 100 if decimal >= 2 else -100 / (decimal - 1)
+
+
+def _token_games(sport, day_start):
+    """The sport's games for one Chicago date: newest cached moneyline pull under 60 minutes old that
+    covers the whole date, else a fresh 1-request pull. Returns (games, where they came from)."""
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    lo = day_start.astimezone(timezone.utc).strftime(fmt)
+    hi = (day_start + timedelta(days=1)).astimezone(timezone.utc).strftime(fmt)
+    path = f"/v4/sports/{sport_key(sport)}/odds"
+    prefix, best = re.sub(r"[^A-Za-z0-9]+", "_", path.strip("/")) + "_", None
+    for name in os.listdir(CACHE_DIR) if os.path.isdir(CACHE_DIR) else []:
+        full = os.path.join(CACHE_DIR, name)
+        if not (name.startswith(prefix) and name.endswith(".json")):
+            continue
+        mtime = os.path.getmtime(full)
+        if time.time() - mtime >= TOKEN_CACHE_SEC or (best and mtime <= best[0]):
+            continue
+        try:
+            with open(full, encoding="utf-8") as f:
+                blob = json.load(f)
+            q = blob["params"]
+            if (blob["path"] == path and "h2h" in q["markets"].split(",")
+                    and all(q.get(k) == v for k, v in BASE_PARAMS.items())
+                    and q.get("commenceTimeFrom", lo) <= lo and q.get("commenceTimeTo", hi) >= hi):
+                best = (mtime, blob["data"])
+        except (ValueError, KeyError, OSError):
+            continue
+    if best:
+        games, src = best[1], f"cached pull, {(time.time() - best[0]) / 60:.0f} min old"
+    else:
+        games, _ = api_get(path, dict(BASE_PARAMS, markets="h2h", commenceTimeFrom=lo, commenceTimeTo=hi))
+        src = "fresh pull"
+    return [g for g in games if to_chicago(parse_utc(g["commence_time"])).date() == day_start.date()], src
+
+
+def _local_model(day):
+    """cbb_check.py's win probabilities from Torvik files already in data/torvik (never downloads).
+    Returns (prob(game) -> {FanDuel team: prob}, note); prob is None when there are no local files.
+    The number is the one cbb_check.py prices with: the lower of its own model and Torvik's."""
+    import cbb_check as cbb
+    path = os.path.join(cbb.CACHE_DIR, f"{cbb.SEASON}_team_results.csv")
+    sked = os.path.join(cbb.CACHE_DIR, f"{cbb.SEASON}_super_sked.csv")
+    if not (os.path.exists(path) and os.path.exists(sked)):
+        return None, "no local model files, so no model numbers"
+    with open(path, encoding="utf-8") as f:
+        ratings, _ = cbb.load_ratings(f.read())
+    with open(sked, encoding="utf-8") as f:
+        proj = cbb.load_projections(f.read())
+    matcher = cbb.Matcher(ratings)
+    age = (time.time() - min(os.path.getmtime(path), os.path.getmtime(sked))) / 3600
+
+    def prob(g):
+        e = cbb.evaluate_game({"away": g["away_team"], "home": g["home_team"], "away_price": 100,
+                               "home_price": 100, "neutral": False}, ratings, proj, matcher, when=day)
+        if e["skip"]:
+            return {}
+        ours, tv = e["p_home"], e["t_home"]     # for e["g"]["home"], which may be flipped
+        tv = ours if tv is None else tv
+        return {e["g"]["home"]: min(ours, tv), e["g"]["away"]: min(1 - ours, 1 - tv)}
+    return prob, f"model files {age:.1f}h old"
+
+
+def _token_combos(legs, n, boost, stake, lo, hi, top=5):
+    """Best `top` n-leg combos (one leg per game) by EV after the fee, combined decimal price lo to hi."""
+    legs = sorted(legs, key=lambda x: x["dec"])
+    big = max((x["dec"] for x in legs), default=1)
+    found, count = [], 0
+
+    def walk(i, picked, dec, p):
+        nonlocal count, found
+        left = n - len(picked)
+        if left == 0:
+            if lo - 1e-9 <= dec <= hi + 1e-9:
+                count += 1
+                win = stake * (1 + (1 + boost / 100) * (dec - 1)) - stake
+                ev = p * win - (1 - p) * stake
+                found.append({"legs": picked, "dec": dec, "p": p, "win": win, "ev": ev, "ev_fee": ev - TOKEN_FEE})
+                if len(found) > 5000:
+                    found = sorted(found, key=lambda c: -c["ev_fee"])[:top]
+            return
+        for j in range(i, len(legs) - left + 1):
+            if dec * legs[j]["dec"] ** left > hi + 1e-9:
+                break                             # legs are sorted, so every later one is too long as well
+            if dec * legs[j]["dec"] * big ** (left - 1) < lo - 1e-9:
+                continue
+            if any(x["id"] == legs[j]["id"] for x in picked):
+                continue
+            walk(j + 1, picked + [legs[j]], dec * legs[j]["dec"], p * legs[j]["p"])
+
+    walk(0, [], 1.0, 1.0)
+    return sorted(found, key=lambda c: -c["ev_fee"])[:top], count
+
+
+def cmd_token(args):
+    """Paper math for a parlay profit-boost token: rank combos of short favorites by EV at no-vig odds."""
+    name = args.sport.lower()
+    if name not in TOKEN_SPORTS:
+        raise OddsError(f"token doesn't support '{args.sport}'. Use one of: {', '.join(TOKEN_SPORTS)}")
+    if args.boost < 0 or args.stake <= 0 or args.legs < 2:
+        raise OddsError("--boost can't be negative, --stake must be above 0 and --legs at least 2.")
+    lo, hi = TOKEN_RANGE.get(args.legs, TOKEN_RANGE_DEFAULT)
+    lo, hi = lo if args.min is None else args.min, hi if args.max is None else args.max
+    if min(abs(lo), abs(hi)) < 100 or _decimal(lo) > _decimal(hi):
+        raise OddsError(f"Bad price range {fmt_price(lo)} to {fmt_price(hi)}: use American odds (100 or more), "
+                        "--min no longer than --max.")
+    span = f"{fmt_price(lo)} to {fmt_price(hi)}"
+    day_start = now_ct().replace(hour=0, minute=0, second=0, microsecond=0)
+    if args.date == "tomorrow":
+        day_start += timedelta(days=1)
+    games, src = _token_games(TOKEN_SPORTS[name], day_start)
+    print(f"{name.upper()} parlay boost, {day_start:%a %m/%d}: {args.legs} legs, {args.boost:g}% boost, "
+          f"${args.stake:g} stake. PAPER ONLY, no bets are placed.\nPrices: {src}.")
+
+    drop = {"already started": 0, "Illinois school": 0, "no two-way moneyline": 0,
+            f"hold above {TOKEN_MAX_HOLD:.0%}": 0}
+    legs, kept = [], 0
+    for g in games:
+        away, home = g["away_team"], g["home_team"]
+        if parse_utc(g["commence_time"]) <= datetime.now(timezone.utc):
+            drop["already started"] += 1
+            continue
+        if name.startswith("ncaa") and (_is_illinois(away) or _is_illinois(home)):
+            drop["Illinois school"] += 1
+            continue
+        ml = {o["name"]: float(o["price"]) for o in market(fanduel(g), "h2h")}
+        if set(ml) != {away, home}:
+            drop["no two-way moneyline"] += 1
+            continue
+        implied = {t: 1 / _decimal(px) for t, px in ml.items()}
+        book = sum(implied.values())
+        if book - 1 > TOKEN_MAX_HOLD:
+            drop[f"hold above {TOKEN_MAX_HOLD:.0%}"] += 1
+            continue
+        kept += 1
+        for t, px in ml.items():
+            if TOKEN_LEG[0] <= px <= TOKEN_LEG[1]:
+                legs.append({"id": g["id"], "game": g, "team": t, "opp": home if t == away else away, "price": px,
+                             "dec": _decimal(px), "p": implied[t] / book, "hold": book - 1})
+    print(f"Games: {len(games)} listed, {kept} usable. Dropped: "
+          + (", ".join(f"{n} {why}" for why, n in drop.items() if n) or "none") + ".")
+
+    if name == "ncaab":
+        prob, note = _local_model(day_start.date())
+        if prob:
+            probs = {x["id"]: prob(x["game"]) for x in legs}
+            for x in legs:
+                x["model"] = probs[x["id"]].get(x["team"])
+            unrated = [x["team"] for x in legs if x["model"] is None]
+            note += "; shown next to each leg for information only"
+            if unrated:
+                note += "\n  no model number for: " + ", ".join(unrated)
+        print(f"Model: {note}")
+
+    print(f"Candidate legs ({fmt_price(TOKEN_LEG[1])} to {fmt_price(TOKEN_LEG[0])}): {len(legs)}")
+    best, count = _token_combos(legs, args.legs, args.boost, args.stake, _decimal(lo), _decimal(hi))
+    if not best:
+        short, long = (_decimal(px) ** args.legs for px in TOKEN_LEG)
+        print(f"No {args.legs}-leg combo is priced {span}"
+              + (f" ({args.legs} legs in this price range make {fmt_price(_american(short))} to "
+                 f"{fmt_price(_american(long))})." if long < _decimal(lo) or short > _decimal(hi) else "."))
+    else:
+        print(f"{count} combo(s) priced {span}; top {len(best)} by EV after the ${TOKEN_FEE:.2f} fee:")
+    for i, c in enumerate(best, 1):
+        boosted = 1 + (1 + args.boost / 100) * (c["dec"] - 1)
+        print(f"\n#{i}  base {fmt_price(_american(c['dec']))} -> boosted {fmt_price(_american(boosted))} "
+              f"(wins ${c['win']:.2f})  |  hit {c['p']:.1%}  |  EV after fee ${c['ev_fee']:+.2f}  |  "
+              f"EV without fee ${c['ev']:+.2f}")
+        for x in sorted(c["legs"], key=lambda x: x["game"]["commence_time"]):
+            print(f"    {ct_str(x['game']['commence_time'])}  {x['team']} {fmt_price(x['price'])} vs {x['opp']}"
+                  f"  (no-vig {x['p']:.1%}, hold {x['hold']:.1%}"
+                  + (f", model {x['model']:.1%}" if x.get("model") is not None else "") + ")")
+    if best:
+        print("\nEV assumes FanDuel's no-vig odds are the true odds and the legs are independent.")
+    print()
+    cmd_budget(None)
+
+
 def cmd_budget(args):
     _, headers = api_get("/v4/sports", {}, use_cache=False)
     print(f"Requests used: {headers.get('x-requests-used', '?')}  |  "
@@ -801,6 +996,16 @@ def main(argv=None):
     t.add_argument("--first", help="comma-separated full team names to print first")
     t.add_argument("--props", help="full team name of the game to pull props for (today only)")
     t.set_defaults(func=cmd_today)
+
+    k = sub.add_parser("token", help="paper math: best parlays for a profit-boost token (places no bets)")
+    k.add_argument("sport", help=", ".join(TOKEN_SPORTS))
+    k.add_argument("--boost", type=float, required=True, help="profit boost in percent, e.g. 30")
+    k.add_argument("--stake", type=float, required=True, help="stake in dollars")
+    k.add_argument("--legs", type=int, required=True, help="legs per parlay")
+    k.add_argument("--min", type=int, help="shortest base price, American (default +250; +450 with 4 legs)")
+    k.add_argument("--max", type=int, help="longest base price, American (default +400; +700 with 4 legs)")
+    k.add_argument("--date", choices=["today", "tomorrow"], default="today", help="Chicago date (default today)")
+    k.set_defaults(func=cmd_token)
 
     g = sub.add_parser("budget", help="show requests used/remaining (free call)")
     g.set_defaults(func=cmd_budget)
