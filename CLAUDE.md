@@ -23,6 +23,7 @@ Your job is to run `fd_odds.py`, show him the results and send him the CSV.
      with fair % and FanDuel edge columns; about 8 requests)
    - "fair odds", "edge", "is this a good price" → `python3 fd_odds.py fair <sport> [--date today|tomorrow]`:
      every FanDuel ML/spread/total against Pinnacle (or a 3+ book median) with the vig removed; 3 requests.
+     `fair boxing` works too: moneylines only, plus which books priced each bout; 1 request.
    - "early win" → `python3 fd_odds.py earlywin [--date today|tomorrow] [--stake 5]`: paper EV of an NBA Early Win
      token on road underdogs facing -150 to -250 home favorites; 1 request, appends to `data/earlywin_log.csv`.
    - "token", "profit boost", "boost parlay" → `python3 fd_odds.py token <sport> --boost 30 --stake 10 --legs 3

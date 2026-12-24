@@ -55,6 +55,7 @@ SPORTS = {
     "wncaab": "basketball_wncaab",
     "mlb": "baseball_mlb",
     "epl": "soccer_epl",
+    "boxing": "boxing_boxing",
 }
 
 FOOTBALL_PROPS = ["player_pass_yds", "player_rush_yds", "player_reception_yds",
@@ -675,12 +676,14 @@ FAIR_COLS = ["game", "start_ct", "market", "side", "line", "price", "fair_power"
 
 
 def cmd_fair(args):
-    """Every FanDuel moneyline, spread and total for one date against multi-book fair odds. 3 requests."""
+    """Every FanDuel moneyline, spread and total for one date against multi-book fair odds. 3 requests
+    (boxing: moneylines only, 1 request, plus the books that priced each bout)."""
     name = args.sport.lower()
-    if name not in FAIR_SPORTS:
-        raise OddsError(f"fair doesn't support '{args.sport}'. Use one of: {', '.join(FAIR_SPORTS)}")
+    if name not in FAIR_SPORTS and name != "boxing":
+        raise OddsError(f"fair doesn't support '{args.sport}'. Use one of: {', '.join(FAIR_SPORTS)}, boxing")
     day = _day_start(args.date)
-    games, pulled = multibook_pull(FAIR_SPORTS[name], day, ["h2h", "spreads", "totals"])
+    games, pulled = multibook_pull(FAIR_SPORTS.get(name, name), day,
+                                   ["h2h"] if name == "boxing" else ["h2h", "spreads", "totals"])
     rows, started = [], 0
     for g in games:
         if name.startswith("ncaa") and (_is_illinois(g["away_team"]) or _is_illinois(g["home_team"])):
@@ -698,6 +701,11 @@ def cmd_fair(args):
     print(f"\n=== {name.upper()} fair odds, {day:%a %m/%d} (PAPER ONLY) ===")
     if started:
         print(f"{started} game(s) already started, not shown.")
+    if name == "boxing":
+        for g in games:
+            print(f"  {_hhmm(g['commence_time'])}  {g['away_team']} @ {g['home_team']}: "
+                  + (", ".join(b["key"] for b in g.get("bookmakers") or [] if market(b, "h2h")) or "no prices"))
+        print()
     if not rows:
         print("No games with FanDuel odds that haven't started.")
         return
@@ -1258,7 +1266,7 @@ def main(argv=None):
     t.set_defaults(func=cmd_today)
 
     f = sub.add_parser("fair", help="FanDuel ML/spread/total vs multi-book fair odds (3 requests)")
-    f.add_argument("sport", help=", ".join(FAIR_SPORTS))
+    f.add_argument("sport", help=", ".join(FAIR_SPORTS) + ", boxing")
     f.add_argument("--date", choices=["today", "tomorrow"], default="today", help="Chicago date (default today)")
     f.set_defaults(func=cmd_fair)
 
